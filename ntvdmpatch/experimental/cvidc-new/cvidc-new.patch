@@ -1,4 +1,4 @@
-﻿--- NT4\private\mvdm\softpc.new\base\cvidcnew\ev_glue.c
+--- NT4\private\mvdm\softpc.new\base\cvidcnew\ev_glue.c
 +++ nt\private\mvdm\softpc.new\base\cvidcnew\ev_glue.c
 30a31,32
 > #include "trace.h"

@@ -1,4 +1,4 @@
-﻿--- NT4\private\mvdm\softpc.new\base\ccpu386\c_main.c
+--- NT4\private\mvdm\softpc.new\base\ccpu386\c_main.c
 +++ nt\private\mvdm\softpc.new\base\ccpu386\c_main.c
 267a268,374
 >    Fast paths for REP MOVS{B,W,D} and REP STOS{B,W,D} (DF=0): per-chunk
