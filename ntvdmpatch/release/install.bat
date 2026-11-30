@@ -16,6 +16,8 @@ if "%1"=="instwow" goto instwow
 if "%1"=="delwow" goto delwow
 if "%1"=="instole" goto instole
 if "%1"=="delole" goto delole
+if "%1"=="instolexp" goto instolexp
+if "%1"=="delolexp" goto delolexp
 if "%1"=="link" goto hardlink
 
 rem Ensure that we are run from 64bit prompt
@@ -268,27 +270,34 @@ goto fini
 
 :instwow
 rem Windows XP SFP 
-for %%I in (gdi.exe user.exe wow32.dll wowexec.exe comm.drv keyboard.drv lanman.drv mouse.drv sound.drv system.drv timer.drv vga.drv wfwnet.drv) do util\wfpreplace %2\%%I
+for %%I in (gdi.exe user.exe wow32.dll wowexec.exe comm.drv keyboard.drv lanman.drv mmsystem.dll mouse.drv sound.drv system.drv timer.drv vga.drv wfwnet.drv) do util\wfpreplace %2\%%I
 md %3
 for %%F in (wow32.dll user.exe) do call :replsysfil %%F %2 %3
-if exist %CD%\ole2\olethk32.dll (
-  for /f "tokens=4-5 delims=[.XP " %%i in ('ver') do (
-    if %%i GEQ 6 (
-      rem only on Win 8 or above
-      if %%i EQU 6 if %%j LSS 3 goto fini
-      rundll32.exe advpack.dll,LaunchINFSection %CD%\ole2.inf
-    )
+rem Pick the OLE2 payload that suits this Windows version:
+rem   5.x          -> ole2xp.inf, only the four files XP/2003 x64 is missing
+rem                   (its own compobj/ole2/olethk32 must be kept, see ole2xp.inf)
+rem   6.0 - 6.2    -> nothing, the in-box files work there
+rem   6.3 and up   -> ole2.inf, the full Win 7 set
+if exist %CD%\ole2\ole2disp.dll (
+  set OLEINF=
+  for /f "tokens=1,2 delims=." %%i in ("%VERSION%") do (
+    if %%i LEQ 5 set OLEINF=ole2xp.inf
+    if %%i GEQ 7 set OLEINF=ole2.inf
+    if %%i EQU 6 if %%j GEQ 3 set OLEINF=ole2.inf
   )
+  if defined OLEINF if exist %CD%\!OLEINF! rundll32.exe advpack.dll,LaunchINFSection %CD%\!OLEINF!
 )
 goto fini
 
 :delwow
-for %%F in (wow32.dll user.exe) do if exist %3\%%I (
-  move /y %3\%%I %2\
-  if exist %3\%%I del %3\%%I
+
+for %%F in (wow32.dll user.exe) do if exist %3\%%F (
+  move /y %3\%%F %2\
+  if exist %3\%%F del %3\%%F
 )
 
 if exist %windir%\inf\ole2.inf RunDll32 advpack.dll,LaunchINFSection %windir%\inf\ole2.inf,DefaultUninstall
+if exist %windir%\inf\ole2xp.inf RunDll32 advpack.dll,LaunchINFSection %windir%\inf\ole2xp.inf,DefaultUninstall
 goto fini
 
 :instole
@@ -296,11 +305,29 @@ for %%F in (olethk32.dll compobj.dll ole2.dll ole2disp.dll ole2nls.dll storage.d
 goto fini
 
 :delole
-for %%F in (olethk32.dll compobj.dll ole2.dll ole2disp.dll ole2nls.dll storage.dll typelib.dll) do if exist %3\%%I (
-  move /y %3\%%I %2\
+for %%F in (olethk32.dll compobj.dll ole2.dll ole2disp.dll ole2nls.dll storage.dll typelib.dll) do if exist %3\%%F (
+  move /y %3\%%F %2\
   rem If they still remain in backup, it means that the files in the system directory probably were replaced by Windows
   rem Update (and protected), thus, we delete our backups in this case so that reinstallation doesn't fail
-  if exist %3\%%I del %3\%%I
+  if exist %3\%%F del %3\%%F
+)
+
+goto fini
+
+:instolexp
+rem XP/2003 x64 subset, see ole2xp.inf.  ole2nls.dll (and storage.dll on some
+rem builds) are SFP-protected there, so clear the protection before the INF
+rem copies over them, then keep the same backup strategy as :instole.
+if exist util\wfpreplace.exe for %%F in (ole2disp.dll ole2nls.dll storage.dll typelib.dll) do util\wfpreplace %2\%%F
+md %3
+for %%F in (ole2disp.dll ole2nls.dll storage.dll typelib.dll) do call :replsysfil %%F %2 %3
+goto fini
+
+:delolexp
+for %%F in (ole2disp.dll ole2nls.dll storage.dll typelib.dll) do if exist %3\%%F (
+  move /y %3\%%F %2\
+  rem Same reasoning as :delole - drop a backup Windows Update has overtaken
+  if exist %3\%%F del %3\%%F
 )
 
 goto fini

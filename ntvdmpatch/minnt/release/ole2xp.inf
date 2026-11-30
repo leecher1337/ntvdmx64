@@ -1,0 +1,67 @@
+[Version]
+Signature=$Windows NT$
+AdvancedINF= 2.5,"advpack.dll" 
+
+; Windows XP x64 / Server 2003 x64 variant of ole2.inf.
+;
+; Those releases already ship working 16-bit COMPOBJ.DLL and OLE2.DLL plus the
+; matching 32-bit thunk OLETHK32.DLL in SysWOW64, so we must NOT overwrite them:
+; the Win 7 OLETHK32.DLL imports _except_handler4_common, _lock and _unlock from
+; msvcrt, which the XP/2003 era msvcrt does not export, so it would fail to load.
+; The 16-bit COMPOBJ.DLL / OLE2.DLL that ship there export and import exactly the
+; same ordinals as the Win 7 ones, so there is nothing to gain either.
+;
+; Missing (or present only as an unusable placeholder) is what we install here:
+;   ole2disp.dll  - absent
+;   typelib.dll   - absent
+;   storage.dll   - absent
+;   ole2nls.dll   - present, but as a 2.5 KB resource-only 32-bit PE stub
+;                   (5.2.3790.1830), not the 16-bit DLL.  Because it is an
+;                   SFP-protected file, instolexp has to run util\wfpreplace on
+;                   it or System File Protection restores the stub from dllcache
+;                   and every OLE2DISP/TYPELIB fixup against OLE2NLS turns into
+;                   "Call to Undefined Dynalink".
+
+[SourceDisksNames.amd64]
+1="OLE2",,,"\ole2"
+
+[SourceDisksFiles.amd64]
+ole2disp.dll=1
+ole2nls.dll=1
+storage.dll=1
+typelib.dll=1
+
+[Ntvdmx64.amd64.System.Files]
+ole2disp.dll,,,0x4006
+ole2nls.dll,,,0x4006
+storage.dll,,,0x4006
+typelib.dll,,,0x4006
+
+[Ntvdmx64.amd64.Inf.Files.Add]
+ole2xp.inf
+
+[Ntvdmx64.amd64.Inf.Files.Del]
+ole2xp.inf
+ole2xp.PNF
+
+[DestinationDirs]
+Ntvdmx64.amd64.System.Files  = 16425
+Ntvdmx64.amd64.Inf.Files.Add = 17
+Ntvdmx64.amd64.Inf.Files.Del = 17
+
+[InstallCmdsPre]
+%10%\Symbols\instntvdmx64.bat instolexp "%16425%" "%10%\Symbols\Backup"
+
+
+[UninstallCmds]
+%10%\Symbols\instntvdmx64.bat delolexp  "%16425%" "%10%\Symbols\Backup"
+
+[DefaultInstall.ntamd64]
+SmartReboot = N
+CopyFiles   = Ntvdmx64.amd64.System.Files, Ntvdmx64.amd64.Inf.Files.Add
+RunPreSetupCommands = InstallCmdsPre
+
+[DefaultUninstall.ntamd64]
+RunPostSetupCommands = UninstallCmds
+CleanUp = 1
+DelFiles    = Ntvdmx64.amd64.System.Files, Ntvdmx64.amd64.Inf.Files.Del
