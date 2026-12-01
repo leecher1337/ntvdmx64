@@ -41,18 +41,87 @@ CCPU		N	N	N	Y
 A2CPU		Y	N	N	N	
 A3CPU		N	Y	N	N	
 					
-The Assembler 4.0 CPU					
-It seems to have a similar interface as the CCPU and also shares a bunch of 
-code (mainly c_main.c) with the CCPU.
-However the instruction emulation seems to be written in EDL (which can 
-generate intermediate JCODE that in turn can output the ugly, unoptimised 
-C-Code that we can see in the CVID VGA-emulation, but I suspect that it 
-also is able to output assembly code). However, not sure how this all 
-fits together yet, because the c_main.c still looks like our CCPU emulator.  
-The MIPS checked builds even include the EDL-compiler, I think 
-(look at BpiEfi_In_C function), but we don't have the EDL-files.
+The Assembler 4.0 CPU (A4CPU, "SoftPC 486")
+
+How it fits together:
+- The CPU is NOT C code. Instruction emulation, fragment manager, video
+  (evid), Nano interpreter and the dynamic code generator are written in EDL.
+  Offline toolchain: 
+
+   .edl -> cpp -> tr (EDL parser/translator) -> J-code -> 
+    hdigest/<host> back end -> "LL" object -> munge -> lcif*.lcf (LCIF).
+
+  The same J-code can instead be printed as C: that is where the ugly
+  S_nnnn_xxx / GLOBAL_xxx code of our x86 CVIDC comes from.
+- The LCIF is embedded in NTVDM.EXE as data (symbol lcifo, 3.4 MB of the
+  5.7 MB EXE; .text is only 1.4 MB) and linked into malloc'ed memory at
+  startup by a private loader (JLd / patchrel.c). It holds 4616 EDL
+  procedures with their names (S_nnnn_ = subroutine, C_nnnn_ = entry called
+  from compiled fragments, no prefix = Nano opcode handler).
+- c_main.c & co. look like our CCPU because they ARE the CCPU: the checked
+  build links the C CPU as reference for "pigging" (Run_the_pig, ccpupig.c:
+  run A4CPU and CCPU side by side and compare state). It is not the CPU
+  that normally executes.
+- The binary contains the complete EDL parser (tr_lex.c/trparse.c, 282
+  grammar rules) but only to compile yoda/SAD breakpoint snippets
+  (BpiEfi_In_C). The EDL->J-code translator and the J-code->host back end
+  are NOT in the binary; the J-code opcode table (165 ops) is.
+
+Execution model:
+- Nano = threaded interpreter. Counts block executions (3-bit counter,
+  COMPILATION_THRESHOLD default 5), then asks for compilation.
+- Light compiler (lc), C part: lc_parse decodes Intel code into "tuples"
+  (64 bytes, max 96 instr per fragment). Each tuple names up to four
+  templates by EFI number (ea, aux ea, access, business). lc_optimise does
+  flag liveness, BP-as-host-pointer (HBP) and DS-base-check placement, and
+  folds idioms (PUSH BP/MOV BP,SP -> ENTER, 2x PUSH16 -> PUSH32 ...).
+- Light compiler, EDL part (CompileSuperfrag): copy-and-patch. For each
+  EFI select a prebuilt host code template (variant chosen by tuple bits,
+  known lazy-flag type and "universe"), copy it into the code buffer and
+  run its PTI bytecode (130 copier actions) to load immediates, emit calls
+  and link exits. No IR, no register allocation at run time.
+- Guest registers are pinned to host registers (MIPS: EAX=$17 EBX=$16
+  ECX=$15 EDX=$14, HSP=$11 host pointer to guest stack, HBP=$13, lazy flag
+  operands F1/F2=$10/$9, $fp = GDP). EIP is never materialised; it is
+  recovered from the host return address via per-buffer cleanup records.
+- Universe = 32-bit mode word (V86, stack big/odd/out-of-bounds, DF, known
+  register bits, GLDC context ...). Fragments are keyed by (EIP, universe).
+- Interrupts are polled at OpJcProcessing (jump counter + stack bounds
+  check at branch targets), never delivered asynchronously.
+- Self modifying code: page protection + dependency records, buffer
+  deletion deferred to a safe point.
+
+Defines / names learned:
+GDP		Global Data Pointer, the one state block; GLOBAL_xxx in generated C
+		is *(GDP+offset). Layout differs per host/build, never reuse offsets
+		across builds! Authoritative headers already in our tree:
+		  x86 : base/cvidc/gdpvar.h (614 names, aligned offsets)
+		  MIPS: host/inc/mips/prod/gdpvar.h (1087 T_GLOBALs, odd offsets,
+		        GDP_CHECKSUM 0x01e9b4fd = symbol GdpPtr_01e9b4fd in the
+		        checked MIPS NTVDM.EXE, i.e. exactly that build)
+		mips/jcode/extract/gdp_names.txt (671 names recovered from the
+		binary) is only a subset of the MIPS header; 563 entries were
+		compared and sit at identical offsets.
+		The MIPS header names 337 slots the x86 one lacks (light compiler,
+		fragment manager, Nano state): useful for meaning only.
+		Raw r1+N offsets in the generated x86 CVIDC code are resolved in
+		cvidc-gdp-offsets.txt (gdpvar.h + struct layouts of evid_c.h).
+EFI		template id (1..6734) selected by the parser for the copier.
+		Names came from an external js/bof.txt (BOFTXT_FILENAME), not embedded.
+LCIF		the linked EDL image (env LCIF_FILENAME overrides the embedded one)
+PTI		"patch item" bytecode attached to each code template
+BPI		breakpoint instrument compiled from an EDL snippet (yoda/SAD)
+HBP / HSP	host pointers caching (E)BP / (E)SP as direct memory pointers
+Ft,F1,F2,F3	lazy flags: flag type + operands, materialised via LUT per flag
+PIG		run two CPUs in lockstep and compare (A4CPU vs CCPU)
+SAD		Insignia's windowed debugger front end talking to the CPU over a
+		"Channel" (SAD_CodeWindow, SAD_IntelRegisters ...); guessed from names
+
+Checked-build env vars: EnableLcOptimise (1), EnableCallFarPatching (0),
+JLD_MISALIGN, LCIF_FILENAME, BOFTXT_FILENAME, HOST_PREFIX, WD, MASTER.
+
 The CPU is compiled into a4Pd.lib and then linked with softpc
-					
+
 Directory structure:					
 g:\4860716\base\Ccpu386\c_main.c					
 g:\4860716\base\Ccpu386\c_reg.c				\486alpha\base\Ccpu386\c_reg.c		
