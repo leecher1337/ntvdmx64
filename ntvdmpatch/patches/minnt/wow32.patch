@@ -1874,7 +1874,7 @@
 < //#include <tsappcmp.h>
 ---
 > #include <tsappcmp.h>
-142a144,189
+142a144,235
 > #ifdef W10
 > /* In 64bit Windows, WOW32Reserved is used by WOW64 to store pointer to 
 >  * syscall dispatcher, therefore we unfortunately have to reserve our
@@ -1916,14 +1916,60 @@
 >     INT              level;
 > } SYSLEVEL;
 > 
-> #define DECLARE_THUNKLOCK
-> #define RELEASE_THUNKLOCK	{_LeaveWin16Lock();}
-> #define RESTORE_THUNKLOCK	{_EnterWin16Lock();}
+> //
+> // RELEASE_THUNKLOCK gives up exactly ONE recursion level of Win16Mutex, and that is
+> // deliberate - do NOT "fix" it into a full ReleaseThunkLock() unwind.  The depth of this
+> // thread's claim on Win16Mutex is the number of nested 16-bit frames that are live on this
+> // thread, so a full release at depth > 1 announces "no 16-bit code is running here" while N
+> // 16-bit callback frames are still on the stack, and another task's thread then takes the
+> // mutex and runs 16-bit code underneath them.  Tried exactly that: PowerPoint 4.0 died with
+> // a 16-bit Stack Fault in POWERPNT.DLL and WOW32 faulted at random places elsewhere.  A
+> // single leave only ever unblocks another task when it reaches 0, i.e. at depth 1, which is
+> // the intended safe yield point.  The full unwind belongs to the explicit ReleaseThunkLock()/
+> // RestoreThunkLock() calls in wumsg.c (GetMessage, PeekMessage, SendMessage, WaitMessage,
+> // Yield ...), where the 16-bit app really has reached a message-loop boundary.
+> //
+> // Finding Win16Mutex NOT held on entry to a thunk means one of two very different things,
+> // and the pair MUST tell them apart - a plain _LeaveWin16Lock()/_EnterWin16Lock() pair got
+> // one right only by accident and the other wrong:
+> //
+> //  (A) An OUTER frame on this very thread deliberately released the whole lock, and we are
+> //      running inside that window - e.g. WU32EnumWindows releases around the whole
+> //      EnumWindows() call, then USER32 invokes W32EnumWindowFunc per window and that
+> //      callback's own RELEASE_THUNKLOCK finds 0.  Here there is nothing to give up and
+> //      nothing to put back: re-entering would LEAK a level that nothing ever gives back,
+> //      and from then on every thunk on this thread runs one level too deep so the single
+> //      leave no longer reaches 0.  That is exactly how PowerPoint 4.0 froze after closing
+> //      the assistant: EnumWindows leaked a level, so the following SetWindowPos released
+> //      2->1 instead of 1->0 and left the mutex held while USER32 sent WM_WINDOWPOSCHANGING
+> //      to a window owned by another WOW task, whose thread then blocked in _EnterSysLevel
+> //      while we waited for its reply.
+> //
+> //  (B) This thread is executing 16-bit code but has NEVER acquired Win16Mutex at all -
+> //      the VDM/GDI bootstrap on the first WOW thread does this (GDI.EXE's init calling
+> //      GetStockObject through an interpreted thunk long before any lock bookkeeping has
+> //      run).  Here the thread is running 16-bit code completely unserialised, and it has to
+> //      take the lock, or the moment a second task exists two threads interpret 16-bit code
+> //      concurrently - which shows up as a 16-bit Stack Fault, a GP fault in KRNL386's
+> //      WOW16WndProc thunk, or a callback landing on Kernel ordinal 0 (DUMMYENTRY), at a
+> //      different place every run.  The old unbalanced _EnterWin16Lock() did acquire it
+> //      here, which is why it was load-bearing: it was a one-shot bootstrap acquisition,
+> //      not a leak.  It is self-limiting - afterwards the thread sits at depth 1 and every
+> //      later thunk balances 1->0->1, so (B) never fires again on that thread.
+> //
+> // ptd->cThunkLockReleased is what distinguishes them: it counts the levels this thread has
+> // voluntarily released and not yet restored, so a non-zero value means (A) and zero means
+> // (B).  Behaviour is unchanged at every depth >= 1 and in case (B); only case (A) - the
+> // leak - changes.
+> //
+> #define DECLARE_THUNKLOCK	DWORD dwThunkLock = 0;
+> #define RELEASE_THUNKLOCK	{dwThunkLock = W32ReleaseThunkLock();}
+> #define RESTORE_THUNKLOCK	{W32RestoreThunkLock(dwThunkLock);}
 > 
 > #else // W10
-143a191
+143a237
 > #define SETCURRENTPTD(x)	CURRENTPTD() = x
-144a193,200
+144a239,246
 > #define x64GetClassInfo		GetClassInfo
 > #define GWL_OFFSET			0
 > #define GCL_MY_WNDPROC		GCL_WNDPROC
@@ -1932,41 +1978,48 @@
 > #define RELEASE_THUNKLOCK	
 > #define RESTORE_THUNKLOCK	
 > #endif // W10
-264a321,326
+264a367,379
 > #ifdef W10
 >     DWORD               sys_count[4];   /* syslevel mutex entry counters */
+>     DWORD               cThunkLockReleased; /* Win16Mutex levels this thread has
+>                                                voluntarily released via RELEASE_THUNKLOCK/
+>                                                ReleaseThunkLock and not yet restored.  Lets
+>                                                a thunk that finds the lock unheld tell a
+>                                                deliberate release window apart from a thread
+>                                                that never acquired it - see wow32.h's
+>                                                RELEASE_THUNKLOCK comment. */
 >     struct tagSYSLEVEL *sys_mutex[4];   /* syslevel mutex pointers */
 >     HANDLE              yield_event;    /* yield event */
 >     HANDLE              yield_wait_event;/* yield event */
 > #endif
-306c368
+306c421
 < extern HANDLE hfLog;        // log file handle, if any
 ---
 > extern __declspec(dllexport) HANDLE hfLog;        // log file handle, if any
-310c372
+310c425
 < extern INT    iLogLevel;    // logging level;  0 implies none
 ---
 > extern __declspec(dllexport) INT    iLogLevel;    // logging level;  0 implies none
-381c443
+381c496
 < #ifndef _X86_
 ---
 > #ifndef _X86xx_
-382a445
+382a498
 > #undef pNtVDMState // Wrongly set in vdm.h on x86 
-551c614
+551c667
 < #ifndef _X86_  // emulated CPU
 ---
 > #ifndef _X86xx_  // emulated CPU
-561c624
+561c677
 < #ifndef _X86_
 ---
 > #ifndef _X86xx_
-591a655,658
+591a708,711
 > #ifdef W10
 > BOOL FASTCALL W32Is16CodeSelCallable(DWORD Address);   // real-LDT check; see wow32.c
 > #endif
 > 
-808c875
+808c928
 < //PTERMSRVCORINIFILE gpfnTermsrvCORIniFile;
 ---
 > PTERMSRVCORINIFILE gpfnTermsrvCORIniFile;
@@ -3158,23 +3211,27 @@
 >             RELEASE_THUNKLOCK
 480a486
 >             RESTORE_THUNKLOCK
-662a669,671
-> #ifdef W10
->         _LeaveWin16Lock();
-> #endif
-663a673,675
-> #ifdef W10
->         _EnterWin16Lock();
-> #endif
-712a725
+644a651
 >     DECLARE_THUNKLOCK
-730a744
+662a670,676
+> #ifdef W10
+>         // Must go through the thunk-lock pair, not a raw _LeaveWin16Lock(): if
+>         // DefWindowProc sends a message back to a 16-bit window on this thread,
+>         // the thunks that callback makes have to recognise this release window
+>         // (case (A) in wow32.h) instead of taking it for an unlocked thread.
+>         RELEASE_THUNKLOCK
+> #endif
+663a678,680
+> #ifdef W10
+>         RESTORE_THUNKLOCK
+> #endif
+712a730
+>     DECLARE_THUNKLOCK
+730a749
 >     RELEASE_THUNKLOCK
-731a746
+731a751
 >     RESTORE_THUNKLOCK
-820a836
->     DECLARE_THUNKLOCK
-831c847,853
+831c851,857
 < 
 ---
 > #ifdef W10
@@ -3184,25 +3241,25 @@
 >          
 >          ReleaseThunkLock(&count);
 > #endif
-835a858,862
+835a862,866
 > #ifdef W10
 >         RestoreThunkLock(count);
 >     }
 >     else ul = t1.message != WM_QUIT;
 > #endif
-844a872
+844a876
 > #ifndef W10 /* msctf.dll also seems to use high timer IDs. Therefore removed check */
-848a877,879
+848a881,883
 > #endif
 > 
 >     LOGDEBUG(LOG_TRACE,("hWnd = %x, msg %d (0x%x), wParam=%08X, lParam=%08X\n", t1.hwnd, t1.message, t1.message, t1.wParam, t1.lParam)); 
-849a881,883
+849a885,887
 > #ifdef W10	/* Filter WM_TIMER that are useless for 16bit world */
 >     if (t1.message != WM_TIMER || HIWORD(t1.wParam) == 0)
 > #endif
-1115a1150
+1115a1154
 >     DECLARE_THUNKLOCK
-1131a1167,1175
+1131a1171,1179
 > #ifdef W10
 >     if (!fNoYield)
 >     {
@@ -3212,11 +3269,11 @@
 >     }
 > #endif
 > 
-1132a1177,1179
+1132a1181,1183
 > #ifdef W10
 >     if (!fNoYield) RESTORE_THUNKLOCK  // PeekMessage can call WndProc which can be 16bit code, therefore lock again 
 > #endif
-1254a1302,1355
+1254a1306,1359
 > #ifdef W10
 >     //
 >     // Emulated WH_JOURNALPLAYBACK (modern Windows blocks the real hook with
@@ -3271,12 +3328,12 @@
 >     }
 > #endif
 > 
-1700a1802,1805
+1700a1806,1809
 > #ifdef W10
 >     DECLARE_THUNKLOCK
 >     LRESULT lResult;
 > #endif
-1760a1866,1896
+1760a1870,1900
 > #ifdef W10
 >             //
 >             // NOT actually the call site hit by the Write "Insert Object"
@@ -3308,14 +3365,13 @@
 >                             hwndItem, mpex.uMsg, mpex.uParam, mpex.lParam, GetLastError(), IsWindow(hwndItem)));
 >             }
 > #else
-1762a1899
+1762a1903
 > #endif
-1825a1963,1966
+1825a1967,1969
 > #ifdef W10
->     DECLARE_THUNKLOCK
 >     LRESULT lResult;
 > #endif
-1904a2046,2075
+1904a2049,2078
 > #ifdef W10
 >         if ( WM_DDE_EXECUTE != mpex.uMsg )
 >         {
@@ -3346,13 +3402,13 @@
 >             WU32WaitMessage(NULL);
 >         }
 > #else
-1905a2077
+1905a2080
 > #endif
-2177a2350
+2177a2353
 >     DECLARE_THUNKLOCK
-2180a2354
+2180a2357
 >     RELEASE_THUNKLOCK
-2184a2359
+2184a2362
 >     RESTORE_THUNKLOCK
 --- NT4\private\mvdm\wow32\wuser.c
 +++ nt\private\mvdm\wow32\wuser.c

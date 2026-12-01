@@ -23,4 +23,10 @@ VOID WINAPI _EnterWin16Lock(void);
 VOID WINAPI _LeaveWin16Lock(void);
 VOID WINAPI ReleaseThunkLock(DWORD *mutex_count);
 VOID WINAPI RestoreThunkLock(DWORD mutex_count);
+// W32ReleaseThunkLock return values - see wow32.h's RELEASE_THUNKLOCK comment
+#define WOW_THUNKLOCK_NONE      0   // lock not held, an outer release is in effect
+#define WOW_THUNKLOCK_RELEASED  1   // we gave up one level, restore puts it back
+#define WOW_THUNKLOCK_ACQUIRE   2   // lock never held by this thread, restore acquires it
+DWORD WINAPI W32ReleaseThunkLock(void);
+VOID  WINAPI W32RestoreThunkLock(DWORD dwThunkLock);
 #endif 
