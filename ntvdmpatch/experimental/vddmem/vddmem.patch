@@ -270,12 +270,13 @@
 > 	 * process terminates. */
 > 	return base;
 > }
-346a473,494
+346a473,495
 >         /* vddmem0 got the real thing: guest linear 0 really is host VA 0,
 >          * so raw VDD pointer arithmetic already works natively.  Tell
 >          * nt_vddcap.c to stay dormant -- see vdd_capture_init(). */
 >         VddZeroPageActive = TRUE;
 >     }
+> #ifndef HAXM
 >     else if ((ret = x86_sas_init_mirror(MaxIntelMemorySize)))
 >     {
 >         /* The low 64K itself is unavailable (x86_sas_init failed, the
@@ -293,6 +294,8 @@
 >                             (IU32) ~PAGE_MASK;
 >         sas_connect_memory(0, initialCommitSize - 1, SAS_RAM);
 >         intelMem = ret;
+347a497
+> #endif	/* !HAXM */
 --- NT4\private\mvdm\softpc.new\host\src\sources.inc
 +++ nt\private\mvdm\softpc.new\host\src\sources.inc
 87a88
