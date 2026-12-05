@@ -11,6 +11,27 @@
  *
  */
 
+/*
+ * Bits the caller may OR into BX for INT 10h AX=4F02h (set VBE mode).
+ * Everything below bit 9 is the mode number itself.
+ */
+#define VESA_SETMODE_MODE_MASK  0x01FF  /* mode number                        */
+#define VESA_SETMODE_ACCEL      0x2000  /* VBE/AF accelerated mode            */
+#define VESA_SETMODE_LFB        0x4000  /* use linear frame buffer (VBE 2.0+) */
+#define VESA_SETMODE_NOCLEAR    0x8000  /* preserve display memory            */
+
+/*
+ * ModeAttributes bits reported by INT 10h AX=4F01h that we care about.
+ */
+#define VESA_MODEATTR_SUPPORTED 0x0001
+#define VESA_MODEATTR_EXTINFO   0x0002
+#define VESA_MODEATTR_BIOSOUT   0x0004
+#define VESA_MODEATTR_COLOUR    0x0008
+#define VESA_MODEATTR_GRAPHICS  0x0010
+#define VESA_MODEATTR_NONVGA    0x0020  /* mode is not VGA compatible         */
+#define VESA_MODEATTR_NOBANK    0x0040  /* bank-switched mode NOT supported   */
+#define VESA_MODEATTR_LFB       0x0080  /* linear frame buffer available      */
+
 #pragma pack(1)
 
 /* 
