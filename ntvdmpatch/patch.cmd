@@ -15,7 +15,7 @@ echo Fixing CVID...
 for %%I in (%BASEPATH%\mvdm\softpc.new\base\cvidc\s????0*.c) do ..\ntvdmpatch\util\sed.exe -i "s/\tIUH\treturnValue,v1=0,v2=0,v3=0,v4=0;\t\treturnValue\t=\t\(.*\)(v1,v2,v3,v4);\treturn(returnValue);\t/goto \1;/g" %%I
 echo Patching NTVDM...
 pushd %BASEPATH%
-for %%I IN (%PATCHROOT%\patches\common\*.patch %PATCHROOT%\patches\%REPO%\*.patch) do %PATCHROOT%\util\patch.exe -N -p2 -i %%I
+for %%I IN (%PATCHROOT%\patches\common\*.patch %PATCHROOT%\patches\%REPO%\*.patch) do (call %PATCHROOT%\util\applypatch.cmd -N -p2 -i %%I || exit /b 1)
 popd
 REM
 REM After patching the files in their original directories, they can be checked in to central directory
@@ -28,29 +28,25 @@ for %%I in (gdpvar.h evidgen.h) do del %BASEPATH%\mvdm\softpc.new\base\ccpu386\%
 echo.
 echo Prepare for use with new CVIDC...
 pushd experimental\cvidc-new
-call patch.cmd
+call patch.cmd || exit /b 1
 popd
 echo.
 echo Installing HAXM-patches to source...
 pushd experimental\haxm
-call patch.cmd
+call patch.cmd || exit /b 1
 popd
 echo.
 echo Installing HYPERV-patches to source...
 pushd experimental\hyperv
-call patch.cmd
+call patch.cmd || exit /b 1
 popd
 echo Installing ADLIB-sound...
 pushd experimental\adlib
-call patch.cmd
+call patch.cmd || exit /b 1
 popd
 echo Installing VESA-update...
 pushd experimental\vesa
-call patch.cmd
-popd
-echo Installing VDDMEM-update...
-pushd experimental\vddmem
-call patch.cmd
+call patch.cmd || exit /b 1
 popd
 
 echo Done patching.

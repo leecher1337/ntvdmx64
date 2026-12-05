@@ -122,6 +122,7 @@ if not "%NEEDSUBST%"=="" (
 )
 endlocal & set "WORKDRV=%WORKDRV%" & set BLDDIR=%BLDDIR%
 
+set PATCHFAILED=
 pushd %BLDDIR%
 set BLDDIR=
 if "%KEEPPAT%"=="" (
@@ -134,10 +135,17 @@ if "%KEEPPAT%"=="" (
   ren MinNT-master minnt
   pushd ntvdmpatch\minnt
   if "%DBGSTP%"=="" (call patch batch) else call patch
-  popd
-  call :buildthis
+  if errorlevel 1 (popd & set PATCHFAILED=1) else (popd & call :buildthis)
 )
 popd
+if "%PATCHFAILED%"=="1" (
+  echo.
+  echo ****************************************************************
+  echo *** Autobuild aborted: a patch failed to apply. See above.
+  echo ****************************************************************
+  if not "%WORKDRV%"=="" subst %WORKDRV%: /d
+  exit /b 1
+)
 rmdir /s /q releases 2>nul
 move /y %WKDIR%\ntvdmpatch\releases .
 if not "%WORKDRV%"=="" subst %WORKDRV%: /d
@@ -162,6 +170,7 @@ pushd ntvdmpatch\minnt
 if "%DBGSTP%"=="" set BATCH=batch
 call prepare %BATCH%
 call patch %BATCH%
+if errorlevel 1 (popd & set PATCHFAILED=1 & exit /b 1)
 set BATCH=
 call mktools
 popd
@@ -171,6 +180,7 @@ call sizzle_minnt.cmd cmdwindow
 call buildrepoidw -y 
 cd %NTROOT%\..\ntvdmpatch
 call patch.cmd
+if errorlevel 1 (set PATCHFAILED=1 & exit /b 1)
 if not "%DBGSTP%"=="" pause
 call bld-minnt%HAXBLD%.cmd
 if not "%DBGSTP%"=="" pause
