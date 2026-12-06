@@ -1,0 +1,298 @@
+--- NT4\private\mvdm\dpmi32\dpmiint.c
++++ nt\private\mvdm\dpmi32\dpmiint.c
+42a43,142
+> #include <stdlib.h>
+> 
+> #if !defined(HAXM) && (!defined(i386) || !defined(MONITOR))
+> 
+> #define DPMI_SEL_IDT 0x8F       // DOSX's SEL_IDT OR STD_RING, dpmi\pmdefs.inc
+> 
+> static BOOL
+> DpmiInt32GatesEnabled(
+>     VOID
+>     )
+> /*++
+> 
+> Routine Description:
+> 
+>     Whether DpmiSetIdtGateType() below is allowed to touch the IDT.  Set
+>     NTVDM_DPMI_INT32GATE=0 to leave the gates as DOSX built them.
+> 
+> --*/
+> {
+>     static int fGates = -1;
+> 
+>     if (fGates == -1) {
+>         char *pch = getenv("NTVDM_DPMI_INT32GATE");
+> 
+>         fGates = (pch && *pch == '0') ? 0 : 1;
+>     }
+> 
+>     return (BOOL)fGates;
+> }
+> 
+> VOID
+> DpmiSetIdtGateType(
+>     USHORT IntNumber,
+>     USHORT Flags
+>     )
+> /*++
+> 
+> Routine Description:
+> 
+>     Gives the IDT gate for IntNumber the frame width the handler behind it
+>     was registered with - see the note at the top of this file: "A 16-bit
+>     client gets 16-bit frames, and a 32 bit client gets 32-bit frames".
+> 
+>     DOSX builds its IDT out of 286 gates (AB_INTRGATE/AB_TRAPGATE in
+>     dpmi\pmdefs.inc), and the gate type is what the CPU uses to decide the
+>     width of the frame it pushes.  So without this, a 32 bit handler is
+>     entered with a 16 bit frame - IP, CS and FLAGS as words - and when it
+>     returns with IRETD it pops 12 bytes off a 6 byte frame and loads the
+>     old FLAGS word as its CS.  That is the DOS/4GW "exception 0Dh ... COD
+>     3244" crash: 3244 is the FLAGS value 3246 with the RPL bits masked off
+>     by the fault's error code.  It only shows up once the client is granted
+>     a 4Gb data limit, because that is what makes DOS/4GW run its interrupt
+>     stubs in full 32 bit mode (DpmiFatDsEnabled() in dpmiselr.c).
+> 
+>     The real CPU builds do not need this: the kernel's instruction emulation
+>     reads DpmiInterruptHandlers[] directly.  The HAXM/Hyper-V builds already
+>     do it in HaxmSetProtectedModeInterrupt(); this is the same arithmetic for
+>     the interpreter.
+> 
+> Arguments:
+> 
+>     IntNumber - the vector whose gate is to be fixed up
+>     Flags     - the VDM_INT_* flags the handler was registered with
+> 
+> Return Value:
+> 
+>     None.
+> 
+> --*/
+> {
+>     PUCHAR pIdt;
+>     PUSHORT pAccess;
+> 
+>     if (!DpmiInt32GatesEnabled()) {
+>         return;
+>     }
+> 
+>     if (getMSW() & MSW_PE) {
+>         pIdt = (PUCHAR)Sim32GetVDMPointer(DPMI_SEL_IDT << 16, 0, 1);
+>     } else {
+>         pIdt = (PUCHAR)Ldt - 0x800;
+>     }
+> 
+>     if (pIdt == NULL) {
+>         return;
+>     }
+> 
+>     //
+>     // Byte 5 of a gate holds P, DPL and type.  Keep P and DPL, and set the
+>     // type to the 286 or 386 interrupt/trap gate the flags call for:
+>     // 6 = 286 interrupt, 7 = 286 trap, 0E = 386 interrupt, 0F = 386 trap.
+>     //
+>     pAccess = (PUSHORT)(pIdt + IntNumber * 8 + 4);
+> 
+>     *pAccess = (USHORT)((*pAccess & 0xE0FF) |
+>                         ((7 + ((Flags & VDM_INT_32) << 2) -
+>                               (Flags & VDM_INT_INT_GATE)) << 8));
+> }
+> 
+> #endif // !HAXM && !(i386 && MONITOR)
+106a207,209
+> #if !defined(HAXM) && (!defined(i386) || !defined(MONITOR))
+>     DpmiSetIdtGateType(IntNumber, Handlers[IntNumber].Flags);
+> #endif
+1157c1260,1274
+<         Limit = (Limit << 12) | 0xfff;
+---
+>         //
+>         // Saturate instead of wrapping. A selector that spans the whole
+>         // address space has a raw limit field of 0xFFFFF, so the Limit++
+>         // above makes it 0x100000, and 0x100000 << 12 is 0 in 32 bits -
+>         // which left a 0xFFF limit on a 4Gb stack and failed every frame a
+>         // DPMI client tried to build on it. That is what DOS/4GW trips over
+>         // once the host honours its 4Gb limit request, see
+>         // DpmiFatDsEnabled() in dpmiselr.c: "Dpmi encountered a stack
+>         // fault!" and then exception 0Ch in the client.
+>         //
+>         if (Limit > 0xFFFFF) {
+>             Limit = 0xFFFFFFFF;
+>         } else {
+>             Limit = (Limit << 12) | 0xfff;
+>         }
+--- NT4\private\mvdm\dpmi32\dpmiselr.c
++++ nt\private\mvdm\dpmi32\dpmiselr.c
+34a35
+> #include <stdlib.h>
+65a67,193
+> extern BOOL VDMForWOW;
+> 
+> #if !defined(i386) || !defined(MONITOR)
+> 
+> static int DpmiFatDs = -1;        // -1 not parsed, 0 clamp, 1 honour
+> static ULONG DpmiFatDsMax = 0;    // 0 = no ceiling
+> 
+> static VOID
+> DpmiFatDsParseEnv(
+>     VOID
+>     )
+> /*++
+> 
+> Routine Description:
+> 
+>     Reads NTVDM_DPMI_FATDS once.  See DpmiFatDsEnabled() below for the
+>     values it takes.
+> 
+> --*/
+> {
+>     char *pch;
+> 
+>     if (DpmiFatDs != -1) {
+>         return;
+>     }
+> 
+>     DpmiFatDs = 1;
+>     pch = getenv("NTVDM_DPMI_FATDS");
+> 
+>     if (pch != NULL) {
+>         if (*pch == '0' && pch[1] == '\0') {
+>             DpmiFatDs = 0;
+>         } else if (*pch != '1' || pch[1] != '\0') {
+>             DpmiFatDsMax = strtoul(pch, NULL, 16);
+>         }
+>     }
+> }
+> 
+> BOOL
+> DpmiFatDsEnabled(
+>     VOID
+>     )
+> /*++
+> 
+> Routine Description:
+> 
+>     Tells DpmiSetDescriptorEntry() whether a client is allowed to keep the
+>     segment limit it asked for, even when that limit reaches beyond the top
+>     of the virtual machine.
+> 
+>     DJGPP builds its "fat DS"/nearptr support (DJGPP v2 FAQ 18.6) by setting
+>     the limit of DS to 0xFFFFFFFF and then reading it back with LSL to see
+>     whether the DPMI host complied; absolute addresses are reached by adding
+>     __djgpp_conventional_base, which relies on the linear address wrapping
+>     around 4Gb. QUAKE is built that way. On a real CPU the client's LDT is
+>     the process LDT, so the host cannot comply (see the clamping code below).
+>     On the emulated/virtualized CPU the LDT is just VDM memory and the limit
+>     is enforced against the VDM address space only: an access past the top
+>     of the VM traps as MMIO on HAXM/Hyper-V, and on ccpu386 the SAS layer
+>     answers it with the junk pattern and drops the write, so neither one
+>     touches anything of the host and the client can have what it asked for.
+> 
+>     The ccpu386 half of that is load bearing here. readSelfMod() in
+>     ccpusas4.c has to see the whole access inside M before it indexes
+>     memory_type[addr>>12] and hands the bulk movers (c_sas_fills*,
+>     c_sas_move_*_forward, c_sas_PWS/PRS) a Start_of_M_area + addr pointer,
+>     because on a 32-bit host that sum wraps for an address in the top 2Gb
+>     and would land on host memory just below M - which is where an app that
+>     takes this limit at face value and then indexes a flat selector
+>     negatively ends up.
+> 
+>     WOW is left clamped: the apps the clamping was written for are the
+>     windows 3.1 apps mentioned below, and krnl386 clamps its own selectors
+>     at 0x7FFEFFFF anyway (3protect.asm).
+> 
+>     NTVDM_DPMI_FATDS controls this:
+> 
+>         unset, or 1   honour the limit as asked (the default)
+>         0             clamp as the real CPU builds do
+>         <hex>         honour it, but not past <hex> - a bisection knob for
+>                       the DOS/4GW case: that extender asks for the same 4Gb
+>                       limit QUAKE does, and on ccpu386 (not on HAXM/WHP) it
+>                       then faults in its own 16-bit startup code. Running it
+>                       with FFFFEFFF (one page short of the top) and with
+>                       7FFFFFFF tells us whether what it trips over is the
+>                       top-of-address-space wrap case in limit_check() or
+>                       merely having the window open at all. Note that a page
+>                       granular descriptor rounds the ceiling up to the end of
+>                       its page, so a ceiling inside the last page (FFFFF000
+>                       and up) is a no-op.
+>                       DpmiFatDsCeiling() returns 0 when there is no ceiling.
+> 
+> Arguments:
+> 
+>     None
+> 
+> Return Value:
+> 
+>     TRUE if client limits are to be honoured as given.
+> 
+> --*/
+> {
+>     DpmiFatDsParseEnv();
+> 
+>     return (BOOL)(DpmiFatDs > 0 && !VDMForWOW);
+> }
+> 
+> static ULONG
+> DpmiFatDsCeiling(
+>     VOID
+>     )
+> /*++
+> 
+> Routine Description:
+> 
+>     Highest limit a client may keep, or 0 for no ceiling.  See
+>     DpmiFatDsEnabled() above.
+> 
+> --*/
+> {
+>     DpmiFatDsParseEnv();
+> 
+>     return DpmiFatDsMax;
+> }
+> 
+> #endif // i386
+> 
+101a230,241
+>     ULONG NewLimit;
+>     BOOL ClampLimits;
+> #if !defined(i386) || !defined(MONITOR)
+>     ULONG Ceiling;
+> #endif
+> 
+> #if defined(i386) && defined(MONITOR)
+>     ClampLimits = TRUE;
+> #else
+>     ClampLimits = !DpmiFatDsEnabled();
+>     Ceiling = DpmiFatDsCeiling();
+> #endif
+131a272,286
+>         // It only applies when the descriptor ends up in the process LDT,
+>         // ie on the real CPU - see DpmiFatDsEnabled() above.
+>         //
+> 
+>         NewLimit = Limit;
+> 
+>         if (ClampLimits) {
+>             if ((Limit > 0x7FFEFFFF) || (Base + Limit > 0x7FFEFFFF)) {
+>                 NewLimit = 0x7FFEFFFF - (Base + 0xFFF);
+>             }
+> #if !defined(i386) || !defined(MONITOR)
+>         } else if (Ceiling != 0 && Limit > Ceiling) {
+>             NewLimit = Ceiling;
+> #endif
+>         }
+133,134c288,289
+<         if ((Limit > 0x7FFEFFFF) || (Base + Limit > 0x7FFEFFFF)) {
+<             Limit = 0x7FFEFFFF - (Base + 0xFFF);
+---
+>         if (NewLimit != Limit) {
+>             Limit = NewLimit;
+--- NT4\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
++++ nt\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
+337c337
+< 
+---
+> 	if (typeSize == 0 || addr >= Length_of_M_area || typeSize > Length_of_M_area - addr) return (SAS_INACCESSIBLE);	/* memory_type[] has no entry past M - see DpmiFatDsEnabled() in dpmi32 */

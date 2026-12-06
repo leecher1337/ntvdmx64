@@ -40,7 +40,7 @@
 > #if defined(CCPU) || defined(HAXM)
 --- NT4\private\mvdm\dpmi32\dpmiint.c
 +++ nt\private\mvdm\dpmi32\dpmiint.c
-106a107,111
+206a207,211
 > #ifdef HAXM
 > 	{extern VOID HaxmSetProtectedModeInterrupt(USHORT IntNumber, USHORT Flags);
 > 	HaxmSetProtectedModeInterrupt(IntNumber, Handlers[IntNumber].Flags);
