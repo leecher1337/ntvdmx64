@@ -48,6 +48,10 @@ echo Installing VESA-update...
 pushd experimental\vesa
 call patch.cmd || exit /b 1
 popd
+echo Installing VDDMEM-update...
+pushd experimental\vddmem
+call patch.cmd || exit /b 1
+popd
 
 echo Done patching.
 :fini
