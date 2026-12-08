@@ -68,10 +68,39 @@ core patch would silently break a later experimental one (see *Scope* for why).
 Files that can't be inverted from a built tree are auto-frozen and logged. Use
 `--scope core` if you ever want only the `patches/` subset.
 
-### Alternative: from a clean tree (`--mode clean`)
+### From nothing but a clean tree (`--mode scratch`)
 
-If you have a tree that has had `prepare.cmd`/setup run but **not** the patches,
-use `--mode clean` (no reverse step).
+If all you have is a tree that had `minnt\prepare.cmd` + `minnt\patch.cmd`
+(steps 3–4 of `doc/minnt.txt`) run but **not** `ntvdmpatch\patch.cmd`, use
+`--mode scratch`:
+
+```bash
+bash src/gitpatch/gitpatch.sh bootstrap --src "/m/bld/wk/minnt/base" --mode scratch
+```
+
+This first **stages** a fully-patched tree next to `.patchsrc` (at
+`.patchsrc.staged`, override with `GP_STAGE_DIR`) by replaying `patch.cmd` end
+to end — the prep file surgery *and* the patches — and then bootstraps from it
+exactly as `--mode patched` would. The only inputs are the ntvdmpatch repo and
+the clean tree; the staged tree is kept so you can inspect it (delete it when
+done, or run `stage` yourself — see *Prep steps*).
+
+### Alternative: `--mode clean`
+
+`--mode clean` takes the tree as given and replays only the `.patch` files, with
+no reverse step and **no prep steps**. That works for `--scope core` on a tree
+where the setup has already been done, but it cannot bootstrap the experimental
+modules: `experimental/cvidc-new/patch.cmd` creates
+`mvdm\softpc.new\base\cvidcnew` by copying files, so nothing in the tree
+matches `cvidc-new.patch` and the replay stops with
+
+```
+gitpatch: forward-apply FAILED for …/experimental/cvidc-new/cvidc-new.patch
+```
+
+Use `--mode scratch` instead. (When a replay does fail, gitpatch now prints the
+patch tool's own output, any rejects, and a per-file dry run marking which
+target is `ABSENT from the source tree` — see *Diagnosing a failed replay*.)
 
 Either way you end up with a git repo at `ntvdmpatch/.patchsrc`:
 
@@ -79,8 +108,12 @@ Either way you end up with a git repo at `ntvdmpatch/.patchsrc`:
 git -C .patchsrc log --oneline      # base + one commit per patch
 ```
 
-> Add `.patchsrc/` to your `.gitignore` — it's a private working repo, not part
-> of the project repo.
+> `.patchsrc/` and `.patchsrc.staged/` are in `ntvdmpatch/.gitignore` — they are
+> private working state, not part of the project repo, and both are rebuildable
+> from a clean tree at any time. Keep `.patchsrc` here rather than inside the
+> pristine source tree: `stage`/`bootstrap` copy `--src` wholesale, so a repo
+> nested under the tree would be copied into the staged tree and would skew the
+> EOL sniffing.
 
 Immediately confirm the round-trip is faithful:
 
@@ -93,6 +126,15 @@ base, asserting the result equals git HEAD **exactly**. Use `git status` /
 `git diff` in `ntvdmpatch` to see whether any regenerated `.patch` changed
 versus what you had (for LF patches it should be byte-identical; see *Line
 endings* below).
+
+> **`--check` is not a dry run.** Despite the name it *writes* every `.patch`
+> file first and only then verifies; the check is on the result, not instead of
+> it. Run it on a clean working tree so `git diff` shows you exactly what the
+> regeneration changed, and `git checkout -- patches/ experimental/` if you do
+> not want to keep it. Two kinds of difference are normal and harmless: hunk
+> anchors move (`835a855,879` becomes `831a851,875` for the same insertion —
+> that is the whole point of the tool) and header lines lose a stray trailing
+> space. A content difference beyond that is worth reading before committing.
 
 ---
 
@@ -302,18 +344,18 @@ So the reverse peels *everything*; `--scope` then controls only which patches ar
   patches by hand.
 
 During the reverse, any file segment that **won't invert** — because it was
-deleted (`ccpu386\evidgen.h`) or overwritten by a later module overlay (haxm's
-`minnt\v86` clobbering `mvdm\v86\dirs`) — is automatically **frozen** (see
-below). bootstrap logs each one, so a built tree bootstraps without hand-holding;
+deleted (`ccpu386\evidgen.h`) or overwritten by a later module overlay — is
+automatically **frozen** (see below). bootstrap logs each one, so a built tree bootstraps without hand-holding;
 you just get a short list of the files that can't be round-tripped through git.
 
 ## Frozen files (patched then deleted or clobbered)
 
 Some files cannot be recovered from a fully-built tree: they were patched and
 then **deleted** (`ccpu386\evidgen.h`, removed at the end of the main
-`patch.cmd`) or **overwritten** by a later module overlay (haxm's `minnt\v86`
-clobbering `mvdm\v86\dirs`). bootstrap detects these — absent files up front,
-clobbered files when their reverse won't apply — marks them **frozen**, and:
+`patch.cmd`) or **overwritten** by a later module overlay — one of the
+`experimental/*/patch.cmd` xcopies shipping its own copy of a file an earlier
+patch already edited. bootstrap detects these — absent files up front, clobbered
+files when their reverse won't apply — marks them **frozen**, and:
 
 * reverse/forward-applies only the *other* files in each affected patch, and
 * at generate time lifts the frozen file's hunk **verbatim** from the original
@@ -326,6 +368,20 @@ a hunk, edit the saved original under `.patchsrc/.git/gitpatch/orig/<patch>` (or
 the generated `.patch`) directly. `verify` covers every non-frozen file; frozen
 hunks are correct by construction (copied verbatim).
 
+If **every** file a patch touches is frozen, bootstrap records an *empty* commit
+for it rather than treating the missing diff as an error — the commit still
+carries the `Target:` trailer, so `generate` reproduces the patch from the saved
+original.
+
+> No patch set currently hits the overlay-clobber case. It used to:
+> `experimental/haxm/minnt/v86` shipped its own `mvdm\v86\dirs`, which clobbered
+> the hunk `haxm-ccpu.patch` had just applied and forced that file to be frozen —
+> and because `mvdm\v86\dirs` was also the *only* file in the former
+> `experimental/hyperv/minnt/build.patch`, that patch became the all-frozen case
+> above. Both went away when `mvdm\v86\dirs` became `DIRS= $(V86MON)`, selected
+> by `bld-minnt.cmd`, with a single producer. The handling stays for the next
+> overlay that does this.
+
 ## Apply order
 
 `generate` and `verify` use the canonical order (mirrors `patch.cmd`):
@@ -334,8 +390,27 @@ hunks are correct by construction (copied verbatim).
 2. `patches/<repo>/*.patch`   (`repo` = `minnt`, override with `GP_REPO=old-src`)
 3. `experimental/cvidc-new/` → `cvidc-new.patch`, then `cvidc-minnt.patch` (minnt)
 4. `experimental/haxm/`      → `minnt/*.patch`, then `haxm-dpmi.patch` (minnt)
-5. `experimental/adlib/*.patch` (minnt)
-6. `experimental/vesa/*.patch`
+5. `experimental/hyperv/`    → `minnt/*.patch` (minnt)
+6. `experimental/adlib/*.patch` (minnt)
+7. `experimental/vesa/`      → `vesa.patch`, then `vesa-lfb.patch`
+8. `experimental/vddmem/*.patch`
+
+`hyperv` must stay after `haxm`: `hyperv/minnt/timer.patch` edits
+`softpc.new\host\src\nt_timer.c`, which `haxm/minnt/haxm-ccpu.patch` has
+already changed, so its line numbers only make sense on the post-haxm state.
+
+`vesa` is listed by name rather than globbed, and that is deliberate: `vesa.patch`
+introduces the banked V7/VBE support and `vesa-lfb.patch` adds the VBE 2.0 linear
+frame buffer on top of it, so the order is load-bearing — and it is *not*
+alphabetical. A glob sorts `vesa-lfb` before `vesa` (`-` is 0x2D, `.` is 0x2E)
+and silently inverts the dependency; the symptom is hunks landing at the wrong
+offsets in `v7_video.c` / `vga_prts.c` rather than a clean failure.
+`vesa\patch.cmd` names the two explicitly for the same reason. Any further vesa
+patch added later is picked up by a trailing glob, after those two.
+
+`vddmem` runs last, matching `patch.cmd`. It applies to both repos — its
+`patch.cmd` has no `REPO` branch — and ships `nt_vddcap.{c,h}` as new files
+(see the prep table below and *New / "shipped-as-is" files*).
 
 Inspect it any time:
 
@@ -346,14 +421,91 @@ bash src/gitpatch/gitpatch.sh files      # every file referenced by the patches
 
 ---
 
+## Prep steps (what `patch.cmd` does besides patching)
+
+`patch.cmd` and the `experimental/*/patch.cmd` scripts also create directories,
+copy headers between directories, rename and delete files and run two `sed`
+fixups. Those are **prerequisites** for the patches that follow, and nothing in
+the `.patch` files describes them. `stage` transcribes them:
+
+| When | What |
+|---|---|
+| before `patches/common` | create `host\inc\x86\{prod,pig}`; copy `cvidc\{gdpvar,sas4gen,cpu_c,CpuInt_c,evid_c}.h` and `mips\prod\pigreg_c.h` into `prod`; copy `patches/common/fmstubs.c` into `obj.vdm`; copy `v86\monitor\x86\{vdpm,longpath}.c` into `host\src`; the "Fixing CVID" `sed` over `cvidc\s????0*.c` |
+| after `patches/<repo>` | publish `ccpu386\{cpu4gen,ccpusas4}.h` and `cvidc\evidgen.h` into `prod`, mirror `prod` → `pig`, delete `ccpu386\{gdpvar,evidgen}.h` |
+| before `cvidc-new` | create `base\cvidcnew` from `experimental/cvidc-new/src` **plus a copy of the already-patched `cvidc` headers** |
+| between `cvidc-new.patch` and `cvidc-minnt.patch` | `\cvidc\` → `\cvidcnew\` in `obj.vdm\{sources,sources.inc}`; the `BASEDIR`/`386_STDCALL` `sed` on the minnt `sources` files |
+| before `haxm` | xcopy `experimental/haxm/v86` into `mvdm\v86` |
+| after `haxm` | rename `v86\haxm\i386` → `x86`, delete `x86\sources`, `haxm\makefile`, `haxm\sources`, overlay `experimental/haxm/minnt/v86` |
+| before/after `hyperv` | xcopy `experimental/hyperv/v86` into `mvdm\v86` |
+| before `adlib` | xcopy `experimental/adlib/host` into `softpc.new\host` |
+| before `vesa` | xcopy `experimental/vesa/softpc.new` into `mvdm\softpc.new` |
+| before `vddmem` | xcopy `experimental/vddmem/softpc.new` into `mvdm\softpc.new` (drops `host\{inc,src}\nt_vddcap.*` in before `vddmem.patch` wires them into `host\src\sources.inc`) |
+
+**Keep these in sync** when a `patch.cmd` changes — they live in the
+`stage_prep_*` functions at the top of the staging section in `gitpatch.sh`,
+and `stage_pre` / `stage_post` / `stage_mid` dispatch them off the tag column
+of `order()`.
+
+Out of scope, deliberately: `minnt\prepare.cmd` and `minnt\patch.cmd` (steps
+3–4 of `doc/minnt.txt`) — the minntfix overlay, the old-DPMI swap and the
+SDK/tools patches. They need the SDK/old-src archives and are a one-off
+repository preparation. `stage` checks the obvious markers and warns if they
+have not been run.
+
+```bash
+# look at the staged tree yourself, without touching .patchsrc
+bash src/gitpatch/gitpatch.sh stage --src "/m/bld/wk/minnt/base" --dest /tmp/built
+```
+
+---
+
+## Diagnosing a failed replay
+
+When `bootstrap` cannot apply a patch it now rolls the working tree back to the
+last good commit and prints three things before exiting:
+
+1. the patch tool's own output (`Hunk #3 FAILED at 412`, `can't find file to
+   patch`, …);
+2. the `.rej` files it wrote;
+3. a **per-file dry run**, one line per file in the patch:
+
+```
+---- per-file dry run --------------------------------------------
+  mvdm/softpc.new/base/cvidcnew/evid_c.h       ok
+  mvdm/softpc.new/base/cvidcnew/ev_glue.c      FAILS  [ABSENT from the source tree]
+      can't find file to patch at input line 3
+```
+
+`ABSENT` means no pristine tree of this flavour has that file. Either a
+`patch.cmd` creates it outside the patches (→ use `--mode scratch`), or it
+belongs to the other repo layout (`mvdm\dpmi\486\*.asm` is old-src only —
+check `GP_REPO`).
+
+A **UTF-8 BOM** on a `.patch` produces exactly this symptom for the patch's
+*first* file only: line 1 reads `<BOM>--- NT4\private\…`, which matches no
+`^--- ` rule, so both GNU patch and (before this change) gitpatch's parsers
+skipped that whole file segment silently. gitpatch now strips a leading BOM in
+every parser, `generate` always writes files back without one, and `selftest.sh`
+fails if any `.patch` in the tree starts with one. If a module behaves as if a
+patch never applied, check for a BOM first:
+
+```bash
+for f in $(bash src/gitpatch/gitpatch.sh order | cut -f4); do
+  head -c 3 "$f" | od -An -tx1 | grep -q 'ef bb bf' && echo "BOM: $f"
+done
+```
+
+---
+
 ## Command reference
 
 | Command | What it does |
 |---|---|
 | `order` | Print the canonical apply order. |
 | `files` | Print every file referenced by the in-scope patches. |
-| `bootstrap --src DIR [--mode patched\|clean] [--scope all\|core] [--eol crlf\|lf] [--force]` | Build `.patchsrc` from a source tree (default scope `all` = whole patch set). `--eol` forces a uniform EOL in every committed blob (else sniffed; falls back to `crlf`). |
-| `generate [--dest DIR] [--check]` | Regenerate all `.patch` files from git; `--check` runs `verify`. |
+| `stage --src CLEAN --dest DIR [--eol crlf\|lf] [--force]` | Replay `patch.cmd` end to end (prep file surgery **and** patches) into a scratch copy of a clean tree. The result is what an autobuild would have. |
+| `bootstrap --src DIR [--mode patched\|clean\|scratch] [--scope all\|core] [--eol crlf\|lf] [--force]` | Build `.patchsrc` from a source tree (default scope `all` = whole patch set). `--mode scratch` stages first, so a clean tree is enough. `--eol` forces a uniform EOL in every committed blob (else sniffed; falls back to `crlf`). |
+| `generate [--dest DIR] [--check]` | Regenerate all `.patch` files from git (this **writes** them); `--check` additionally runs `verify` on the result. |
 | `verify [--dest DIR]` | Apply the (regenerated) patches to base, assert result == git HEAD. |
 | `newfiles --src DIR` | List committed files absent from a pristine tree (ship-as-is candidates). |
 | `add-source --src DIR <relpath>…` | Bring not-yet-patched original file(s) into the repo and fold them into the base commit (clean tree required). |
@@ -438,7 +590,10 @@ introspection commands.
 `selftest.sh` builds a synthetic source tree + two chained patches (the second
 depends on the first and also creates a new file) and exercises the whole cycle
 — clean bootstrap, reverse-apply bootstrap, generate, verify, CRLF preservation,
-and newfiles detection. Run it anywhere to sanity-check the engine:
+and newfiles detection. It also builds a synthetic `experimental/cvidc-new`
+module to cover `stage` / `--mode scratch` and UTF-8-BOM tolerance, and checks
+the real patch root for the hyperv tier and for BOM'd `.patch` files. Run it
+anywhere to sanity-check the engine:
 
 ```bash
 bash src/gitpatch/selftest.sh

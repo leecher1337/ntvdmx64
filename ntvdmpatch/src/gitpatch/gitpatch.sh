@@ -15,8 +15,16 @@
 # Subcommands:
 #   order                 Print the canonical patch apply order.
 #   files                 Print every file referenced by the in-scope patches.
-#   bootstrap   --src DIR [--eol crlf|lf]
+#   stage       --src CLEAN --dest DIR
+#                         Replay patch.cmd end to end (prep file surgery AND
+#                         patches) into a scratch copy of a clean tree,
+#                         producing the tree an autobuild would have. "Clean"
+#                         = after minnt\prepare.cmd + minnt\patch.cmd (steps
+#                         3-4 of doc/minnt.txt), before ntvdmpatch\patch.cmd.
+#   bootstrap   --src DIR [--mode patched|clean|scratch] [--eol crlf|lf]
 #                         Build the git working repo from a source tree.
+#                         --mode scratch stages first (see above), so the only
+#                         inputs are the ntvdmpatch repo + a pristine tree.
 #                         --eol forces a uniform EOL in every committed blob
 #                         (default: sniff from pristine sources, fall back
 #                         to crlf). Equivalent to GP_EOL=... in the env.
@@ -61,6 +69,7 @@ else
   esac
 fi
 DIFFBIN="${GP_DIFF:-diff}"        # GNU diff
+SEDBIN="${GP_SED:-sed}"           # GNU sed (stage replays patch.cmd's sed fixups)
 # Which patch sets to manage:
 #   core = patches/common + patches/<repo>  (pure -p2 applications; reverse
 #          cleanly; this is where the line-number churn lives)
@@ -78,6 +87,12 @@ log() { echo "[gitpatch] $*" >&2; }
 #   1. "--- NT4\private\<path>" / "+++ nt\private\<path>"  (backslashes; majority)
 #   2. "Index: nt/private/<path>" + a 67-char "===" line   (forward slashes)
 # Both strip to the same -p2 relative path ("mvdm/...").
+
+# A UTF-8 BOM saved onto a .patch by a Windows editor makes line 1 read
+# "<BOM>--- NT4\private\..." -- which matches no /^--- / rule, so that whole
+# first file segment becomes invisible to every parser below (and to the patch
+# tool, which then reports "can't find file to patch"). Every awk pass strips a
+# leading BOM; generate always writes the files back without one.
 
 # Detect a patch's header style: prints "index" or "minus".
 patch_style() {
@@ -106,6 +121,7 @@ emit_header() { # $1 = path (forward slashes)  $2 = style
 #    LF) still matches the worktree file and the result keeps a uniform EOL.
 normalize_patch() {
   awk '
+  NR==1 { sub(/^\357\273\277/, "") }   # tolerate a UTF-8 BOM on line 1
     /^--- / || /^\+\+\+ / { gsub(/\\/, "/"); sub(/\r$/, ""); print; next }
     /^Index: / || /^==/ || /^---\r?$/ || /^[0-9]/ { sub(/\r$/, ""); print; next }
     { print }
@@ -118,6 +134,7 @@ normalize_patch() {
 # context bytes don't byte-match the file's line endings, so we align them.
 normalize_patch_for_tree() {
   awk -v eol="${TREE_EOL:-}" '
+  NR==1 { sub(/^\357\273\277/, "") }   # tolerate a UTF-8 BOM on line 1
     /^--- / || /^\+\+\+ / { gsub(/\\/, "/"); sub(/\r$/, ""); print; next }
     /^Index: / || /^==/ || /^---\r?$/ || /^[0-9]/ { sub(/\r$/, ""); print; next }
     {
@@ -183,6 +200,7 @@ normalize_tree_eol() { # $1 = root
 # Handles both header styles; never fails (no grep), so it is set -e safe.
 files_in_patch() {
   awk '
+  NR==1 { sub(/^\357\273\277/, "") }   # tolerate a UTF-8 BOM on line 1
     /^--- /    { s=$0; sub(/^--- /,"",s);    gsub(/\\/,"/",s); sub(/[ \t\r]+$/,"",s);
                  sub(/^NT4\/private\//,"",s); print s; next }
     /^Index: / { s=$0; sub(/^Index: /,"",s); gsub(/\\/,"/",s); sub(/[ \t\r]+$/,"",s);
@@ -200,6 +218,8 @@ files_in_patch() {
 patch_filter() {  # $1=patchfile  $2=keep|drop  $3=file-with-one-path-per-line
   awk -v mode="$2" -v flist="$3" '
     BEGIN { while ((getline l < flist) > 0) if (l!="") sel[l]=1 }
+  NR==1 { sub(/^\357\273\277/, "") }   # tolerate a UTF-8 BOM on line 1
+
     function pathof(line,  s) {
       s=line; sub(/^--- /,"",s); sub(/^Index: /,"",s);
       gsub(/\\/,"/",s); sub(/[ \t\r]+$/,"",s);
@@ -216,23 +236,77 @@ patch_filter() {  # $1=patchfile  $2=keep|drop  $3=file-with-one-path-per-line
 # apply_forward <patch> <dir> [frozenlist]
 # With a frozen list, segments for frozen files are dropped before applying (and
 # not pre-created), so a referenced-but-deleted file does not derail the patch.
+# Files that apply_forward had to create empty because they were absent from
+# the tree, and the patch tool's own output -- both kept for diagnose_apply.
+APPLY_LOG=""
+APPLY_PRECREATED=""
+APPLY_REJECTS=""
 apply_forward() {
   local pf="$1" dir="$2" frozen="${3:-}" rel
   local src="$pf"
   if [ -n "$frozen" ]; then
     src=$(mktemp); patch_filter "$pf" drop "$frozen" > "$src"
   fi
+  APPLY_PRECREATED=""
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     if [ ! -e "$dir/$rel" ]; then
       mkdir -p "$dir/$(dirname "$rel")"
       : > "$dir/$rel"
+      APPLY_PRECREATED="$APPLY_PRECREATED$rel"$'\n'
     fi
   done < <(files_in_patch "$src")
   local rc=0
-  normalize_patch_for_tree "$src" | "$PATCHBIN" -s -N -p2 -d "$dir" --no-backup-if-mismatch >/dev/null 2>&1 || rc=$?
+  rm -f "$APPLY_LOG"; APPLY_LOG=$(mktemp)
+  # Keep the patch tool's diagnostics: "Hunk #3 FAILED at 412" is the single
+  # most useful line when a replay stops, and throwing it away turned every
+  # failure into a bare "forward-apply FAILED". diagnose_apply prints it.
+  normalize_patch_for_tree "$src" | "$PATCHBIN" -N -p2 -d "$dir" --no-backup-if-mismatch >"$APPLY_LOG" 2>&1 || rc=$?
+  # Note the rejects now: the caller may restore the tree before diagnosing.
+  APPLY_REJECTS=""
+  [ "$rc" = 0 ] || APPLY_REJECTS=$(find "$dir" -name '*.rej' 2>/dev/null | head -20)
   [ -n "$frozen" ] && rm -f "$src"
   return $rc
+}
+
+# Explain a failed apply_forward: the patch tool's own output, any .rej files
+# left behind, and a per-file verdict naming the first file whose hunks do not
+# match -- plus WHY, which for the experimental modules is almost always
+# "absent from the --src tree" (a prerequisite that patch.cmd creates by
+# copying/renaming files rather than by patching; see `stage`).
+# Call it on a tree restored to its pre-apply state, so the dry runs are clean.
+diagnose_apply() { # $1 = patchfile  $2 = dir  $3 = frozen list (may be empty)
+  local pf="$1" dir="$2" frozen="${3:-}" rel seg rc out state
+  {
+    echo "---- patch tool output -------------------------------------------"
+    if [ -n "$APPLY_LOG" ] && [ -s "$APPLY_LOG" ]; then sed 's/^/  /' "$APPLY_LOG"
+    else echo "  (none)"; fi
+    if [ -n "$APPLY_REJECTS" ]; then
+      echo "---- rejects the patch tool wrote --------------------------------"
+      printf '%s\n' "$APPLY_REJECTS" | sed "s#^$dir/#  #"
+    fi
+    echo "---- per-file dry run --------------------------------------------"
+  } >&2
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if [ -n "$frozen" ] && grep -qxF "$rel" "$frozen" 2>/dev/null; then
+      printf '  %-62s skipped (frozen)\n' "$rel" >&2; continue
+    fi
+    state=present
+    [ -e "$dir/$rel" ] || state="ABSENT from the source tree"
+    seg=$(mktemp); patch_filter "$pf" keep <(printf '%s\n' "$rel") > "$seg"
+    [ -e "$dir/$rel" ] || { mkdir -p "$dir/$(dirname "$rel")"; : > "$dir/$rel"; }
+    rc=0
+    out=$(normalize_patch_for_tree "$seg" | "$PATCHBIN" -N -p2 -d "$dir" --dry-run 2>&1) || rc=$?
+    if [ "$rc" = 0 ]; then
+      printf '  %-62s ok\n' "$rel" >&2
+    else
+      printf '  %-62s FAILS  [%s]\n' "$rel" "$state" >&2
+      printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+    rm -f "$seg"
+  done < <(files_in_patch "$pf")
+  echo "------------------------------------------------------------------" >&2
 }
 
 # Try to REVERSE a patch fragment in $GITREPO. Dry-runs first so a fragment that
@@ -287,6 +361,16 @@ order() {
     done
   fi
 
+  # experimental/hyperv (minnt only per patch.cmd). Must follow haxm: hyperv's
+  # timer.patch edits softpc.new\host\src\nt_timer.c, which haxm-ccpu.patch
+  # has already changed, so its line numbers assume the post-haxm state.
+  if [ "$REPO" = minnt ]; then
+    for f in "$PATCHROOT"/experimental/hyperv/minnt/*.patch; do
+      [ -e "$f" ] || continue; base=$(basename "$f" .patch)
+      _emit "experimental/hyperv/minnt/$(basename "$f")" hyperv "$base" "$f"
+    done
+  fi
+
   # experimental/adlib (minnt only per patch.cmd)
   if [ "$REPO" = minnt ]; then
     for f in "$PATCHROOT"/experimental/adlib/*.patch; do
@@ -295,10 +379,32 @@ order() {
     done
   fi
 
-  # experimental/vesa
+  # experimental/vesa. The order here is load-bearing and is NOT alphabetical:
+  # vesa.patch introduces the banked V7/VBE support and vesa-lfb.patch adds the
+  # VBE 2.0 linear-frame-buffer path on top of it. vesa\patch.cmd names the two
+  # explicitly for exactly that reason, so mirror its list rather than globbing
+  # -- a glob sorts "vesa-lfb" BEFORE "vesa" ('-' < '.') and silently inverts
+  # the dependency, which shows up later as hunks landing at the wrong offsets
+  # in v7_video.c / vga_prts.c.
+  for base in vesa vesa-lfb; do
+    f="$PATCHROOT/experimental/vesa/$base.patch"
+    [ -e "$f" ] || continue
+    _emit "experimental/vesa/$base.patch" vesa "$base" "$f"
+  done
+  # Any further vesa patch added later, after the two known ones.
   for f in "$PATCHROOT"/experimental/vesa/*.patch; do
     [ -e "$f" ] || continue; base=$(basename "$f" .patch)
+    case "$base" in vesa|vesa-lfb) continue ;; esac
     _emit "experimental/vesa/$(basename "$f")" vesa "$base" "$f"
+  done
+
+  # experimental/vddmem -- last in patch.cmd, after vesa. Its patch.cmd xcopies
+  # softpc.new\host\{inc,src}\nt_vddcap.* into the tree before patching (see
+  # stage_prep_vddmem_pre), then applies its patches with -N -p2. Applies to
+  # both repos: vddmem\patch.cmd has no REPO branch.
+  for f in "$PATCHROOT"/experimental/vddmem/*.patch; do
+    [ -e "$f" ] || continue; base=$(basename "$f" .patch)
+    _emit "experimental/vddmem/$(basename "$f")" vddmem "$base" "$f"
   done
   return 0
 }
@@ -317,6 +423,295 @@ trailer() {
   git_q show -s --format=%B "$1" | sed -n "s/^$2: //p" | sed -n '1p'
 }
 
+# --- staging: replay patch.cmd's out-of-patch file surgery ------------------
+# patch.cmd (and each experimental/*/patch.cmd) does more than apply patches.
+# It creates directories, copies headers between directories, renames and
+# deletes files and runs two sed fixups -- and those steps are PREREQUISITES
+# for the patches that follow. The clearest case is cvidc-new: its patch.cmd
+# materialises mvdm\softpc.new\base\cvidcnew from experimental\cvidc-new\src
+# plus a copy of the ALREADY PATCHED cvidc headers, and only then does
+# cvidc-new.patch edit evid_c.h / evidfunc.h in there. Nothing in the .patch
+# files describes that, so a pristine tree can never satisfy them: gitpatch's
+# "pre-create the target empty" fallback leaves the hunks with nothing to
+# match and the replay stops.
+#
+# `stage` replays the WHOLE pipeline -- prep steps and patches, in patch.cmd's
+# order -- into a scratch copy of a pristine tree, yielding exactly the tree an
+# autobuild produces. `bootstrap --mode scratch` then runs the ordinary,
+# well-tested --mode patched reverse-apply against that tree, so a .patchsrc
+# can be built from nothing but the ntvdmpatch repo and a pristine source tree.
+#
+# The prep steps below are a line-by-line transcription of the .cmd files; keep
+# them in sync when a patch.cmd changes.
+
+st_log() { echo "[gitpatch:stage] $*" >&2; }
+
+# copy /Y FILE FILE  -- a missing source is tolerated, exactly like a cmd
+# script that never checks errorlevel.
+st_copy() { [ -f "$1" ] || return 0; mkdir -p "$(dirname "$2")"; cp -f "$1" "$2"; }
+
+# Case-insensitive copy of one name out of a directory. cmd is case-blind and
+# the NT sources are not consistently cased (patch.cmd asks for "CpuInt_c.h",
+# the file on disk is "cpuint_c.h"), so a case-sensitive filesystem needs this.
+st_copy_ci() { # $1 = src dir  $2 = name  $3 = dest dir
+  local hit; hit=$(find "$1" -maxdepth 1 -iname "$2" -type f 2>/dev/null | head -1)
+  [ -n "$hit" ] || return 0
+  mkdir -p "$3"; cp -f "$hit" "$3/$(basename "$hit")"
+}
+
+# xcopy /S /Y SRCDIR DESTDIR\  -- copies the CONTENTS of SRCDIR into DESTDIR.
+# Every st_xcopy source is a module tree under $PATCHROOT, i.e. files that are
+# NOT part of the source tree and carry the patch repo's own line endings. Pull
+# them onto the tree's convention, or a later patch against one of these overlaid
+# files finds context bytes that don't match. No-op when both sides are already
+# CRLF, which is the normal Windows case.
+st_xcopy() {
+  [ -d "$1" ] || return 0
+  mkdir -p "$2"; cp -Rf "$1"/. "$2"/
+  [ -n "${TREE_EOL:-}" ] || return 0
+  local f
+  while IFS= read -r f; do normalize_file_eol "$2/${f#$1/}"; done < <(find "$1" -type f 2>/dev/null)
+  return 0
+}
+st_del()   { rm -f "$1"; }
+st_ren()   { [ -e "$1" ] || return 0; rm -rf "$2"; mv "$1" "$2"; }
+
+# Tolerant forward apply, mirroring `util\patch.exe -N -p2 -i %%I` inside a cmd
+# FOR loop: a patch whose target does not exist in this repo flavour (e.g. the
+# dpmi\486 sources, which only exist in the old-src tree) simply fails and the
+# loop moves on. Unlike apply_forward we do NOT pre-create missing targets --
+# patch.exe doesn't either, and pre-creating would silently invent empty files.
+st_patch() { # $1 = patchfile  $2 = tree root
+  [ -f "$1" ] || return 0
+  local rc=0 out
+  # Align the patch's CONTENT line endings with the tree's (set by cmd_stage).
+  # On a Windows CRLF tree against these CRLF patches this is the identity; it
+  # only matters when the sources were checked out with LF (e.g. on Linux),
+  # where unaligned context bytes make every hunk mismatch.
+  out=$(normalize_patch_for_tree "$1" | "$PATCHBIN" -N -p2 -d "$2" --no-backup-if-mismatch 2>&1) || rc=$?
+  if [ "$rc" != 0 ]; then
+    st_log "  note: ${1#$PATCHROOT/} rc=$rc (patch.cmd ignores this too)"
+    printf '%s\n' "$out" | grep -E 'FAILED|No file|can.t find|Reversed' | sed 's/^/      /' >&2 || true
+  fi
+  return 0
+}
+
+# ---- patch.cmd, before patches\common + patches\<repo> ---------------------
+stage_prep_begin() { # $1 = tree
+  local T="$1"
+  local C="$T/mvdm/softpc.new/base/cvidc"
+  local P="$T/mvdm/softpc.new/host/inc/x86/prod"
+  mkdir -p "$P" "$T/mvdm/softpc.new/host/inc/x86/pig"
+  local h
+  for h in gdpvar.h sas4gen.h cpu_c.h CpuInt_c.h evid_c.h; do st_copy_ci "$C" "$h" "$P"; done
+  st_copy "$T/mvdm/softpc.new/host/inc/mips/prod/pigreg_c.h" "$P/pigreg_c.h"
+  st_copy "$PATCHROOT/patches/common/fmstubs.c" "$T/mvdm/softpc.new/obj.vdm/fmstubs.c"
+  normalize_file_eol "$T/mvdm/softpc.new/obj.vdm/fmstubs.c"
+  # MinNT-specific: the softpc host build needs these two monitor sources.
+  if [ -f "$T/mvdm/v86/monitor/x86/vdpm.c" ]; then
+    st_copy "$T/mvdm/v86/monitor/x86/vdpm.c"     "$T/mvdm/softpc.new/host/src/vdpm.c"
+    st_copy "$T/mvdm/v86/monitor/x86/longpath.c" "$T/mvdm/softpc.new/host/src/longpath.c"
+  fi
+  # "Fixing CVID": collapse the generated trampolines in cvidc\s????0*.c into a
+  # goto. The expression is verbatim from patch.cmd (GNU sed reads \t as TAB).
+  local f n=0
+  for f in "$C"/s????0*.c; do
+    [ -e "$f" ] || continue
+    "$SEDBIN" -i 's/\tIUH\treturnValue,v1=0,v2=0,v3=0,v4=0;\t\treturnValue\t=\t\(.*\)(v1,v2,v3,v4);\treturn(returnValue);\t/goto \1;/g' "$f"
+    n=$((n+1))
+  done
+  st_log "prep: headers staged into host\\inc\\x86\\prod, CVID fixup on $n file(s)"
+}
+
+# ---- patch.cmd, after the core patch sets ----------------------------------
+stage_prep_core_done() { # $1 = tree
+  local T="$1" P="$1/mvdm/softpc.new/host/inc/x86/prod"
+  st_copy "$T/mvdm/softpc.new/base/ccpu386/cpu4gen.h"  "$P/cpu4gen.h"
+  st_copy "$T/mvdm/softpc.new/base/ccpu386/ccpusas4.h" "$P/ccpusas4.h"
+  st_copy "$T/mvdm/softpc.new/base/cvidc/evidgen.h"    "$P/evidgen.h"
+  mkdir -p "$T/mvdm/softpc.new/host/inc/x86/pig"
+  cp -f "$P"/* "$T/mvdm/softpc.new/host/inc/x86/pig/" 2>/dev/null || true
+  # These two are now owned by host\inc\x86\prod; the ccpu386 copies must go,
+  # which is why gitpatch has to "freeze" ccpu386\evidgen.h in patched mode.
+  st_del "$T/mvdm/softpc.new/base/ccpu386/gdpvar.h"
+  st_del "$T/mvdm/softpc.new/base/ccpu386/evidgen.h"
+  st_log "prep: central headers published to host\\inc\\x86\\{prod,pig}"
+}
+
+# ---- experimental/cvidc-new/patch.cmd --------------------------------------
+stage_prep_cvidc_new() { # $1 = tree
+  local T="$1"
+  local N="$T/mvdm/softpc.new/base/cvidcnew" C="$T/mvdm/softpc.new/base/cvidc"
+  mkdir -p "$N"
+  st_xcopy "$PATCHROOT/experimental/cvidc-new/src" "$N"
+  local h
+  for h in access_c.h ccpudefs.inc cpuint_c.h ev_glue.c evid_c.h evidfunc.c \
+           evidfunc.h evidgen.h fm_c.h fpu_c.h gdebug.h gdpvar.h gldc_c.h \
+           page_c.h prot_c.h segreg_c.h trace_c.h vglfunc.c makefile; do
+    st_copy_ci "$C" "$h" "$N"
+  done
+  st_log "prep: cvidcnew materialised from experimental\\cvidc-new\\src + patched cvidc"
+}
+
+# Runs BETWEEN cvidc-new.patch and cvidc-minnt.patch, as patch.cmd does.
+stage_prep_cvidc_new_mid() { # $1 = tree
+  local T="$1" s
+  for s in sources sources.inc; do
+    if [ -f "$T/mvdm/softpc.new/obj.vdm/$s" ]; then
+      "$SEDBIN" -i 's/\\cvidc\\/\\cvidcnew\\/g' "$T/mvdm/softpc.new/obj.vdm/$s"
+    fi
+  done
+  if [ "$REPO" = minnt ]; then
+    for s in "$T/mvdm/softpc.new/base/cvidcnew/sources" \
+             "$T/mvdm/softpc.new/base/cvidcnew/test/sources"; do
+      if [ -f "$s" ]; then
+        "$SEDBIN" -i 's/\$(BASEDIR)\\private/\$(PROJECT_ROOT)/g; s/386_STDCALL/X86_STDCALL/g' "$s"
+      fi
+    done
+  fi
+  return 0
+}
+
+# ---- experimental/haxm/patch.cmd -------------------------------------------
+stage_prep_haxm_pre()  { st_xcopy "$PATCHROOT/experimental/haxm/v86" "$1/mvdm/v86"; }
+stage_prep_haxm_post() { # $1 = tree
+  local T="$1"
+  [ "$REPO" = minnt ] || return 0
+  st_ren "$T/mvdm/v86/haxm/i386" "$T/mvdm/v86/haxm/x86"
+  st_del "$T/mvdm/v86/haxm/x86/sources"
+  st_del "$T/mvdm/v86/haxm/makefile"
+  st_del "$T/mvdm/v86/haxm/sources"
+  # Overlays the minnt build files for the haxm module itself (v86\haxm\*).
+  # It deliberately does NOT ship mvdm\v86\dirs: that file is patched once, by
+  # haxm-ccpu.patch, to "DIRS= $(V86MON)", and bld-minnt.cmd sets V86MON to
+  # haxm or hyperv (empty for a CCPU build). An earlier revision overlaid
+  # mvdm\v86\dirs here, which clobbered that patch and forced the file to be
+  # frozen -- don't reintroduce it. (build.exe ignores !if in a dirs file, so
+  # the macro is the only way to select the directory.)
+  st_xcopy "$PATCHROOT/experimental/haxm/minnt/v86" "$T/mvdm/v86"
+  st_log "prep: haxm i386->x86, minnt build files overlaid"
+}
+
+# ---- experimental/hyperv/patch.cmd -----------------------------------------
+# patch.cmd xcopies v86 both before and after patching; the second pass is a
+# no-op here (no hyperv patch touches mvdm\v86\hyperv) but is kept for fidelity.
+stage_prep_hyperv_pre()  { st_xcopy "$PATCHROOT/experimental/hyperv/v86" "$1/mvdm/v86"; }
+stage_prep_hyperv_post() { st_xcopy "$PATCHROOT/experimental/hyperv/v86" "$1/mvdm/v86"; }
+
+# ---- experimental/adlib/patch.cmd ------------------------------------------
+stage_prep_adlib_pre() { st_xcopy "$PATCHROOT/experimental/adlib/host" "$1/mvdm/softpc.new/host"; }
+
+# ---- experimental/vesa/patch.cmd -------------------------------------------
+stage_prep_vesa_pre() { st_xcopy "$PATCHROOT/experimental/vesa/softpc.new" "$1/mvdm/softpc.new"; }
+
+# ---- experimental/vddmem/patch.cmd -----------------------------------------
+# xcopy /S /Y softpc.new %BASEPATH%\mvdm\softpc.new\  -- drops nt_vddcap.{c,h}
+# in before vddmem.patch, which wires them into host\src\sources.inc.
+stage_prep_vddmem_pre() { st_xcopy "$PATCHROOT/experimental/vddmem/softpc.new" "$1/mvdm/softpc.new"; }
+
+# `stage` replays step 8 of doc/minnt.txt (ntvdmpatch\patch.cmd) only. Steps
+# 3-4 -- minnt\prepare.cmd and minnt\patch.cmd, which overlay the minntfix
+# files and swap the old DPMI tree into place -- need the SDK/old-src archives
+# and are a one-off repository preparation, so they stay outside gitpatch.
+# Spot the most visible markers and say so, rather than silently staging a
+# tree in which a third of the patches find no target.
+stage_check_prereqs() { # $1 = tree
+  [ "$REPO" = minnt ] || return 0
+  local T="$1" miss=""
+  [ -f "$T/mvdm/dpmi/486/dxstrt.asm" ] || miss="$miss mvdm\\dpmi\\486\\ (old DPMI swap)"
+  [ -f "$T/mvdm/dpmi32/dpmi32p.h" ]    || miss="$miss mvdm\\dpmi32\\dpmi32p.h (old DPMI swap)"
+  [ -d "$T/mvdm/wow16/kernel31" ]      || miss="$miss mvdm\\wow16\\kernel31 (minntfix overlay)"
+  [ -n "$miss" ] || return 0
+  st_log "WARNING: --src does not look prepared. Missing:$miss"
+  st_log "         Run ntvdmpatch\\minnt\\prepare.cmd and ntvdmpatch\\minnt\\patch.cmd"
+  st_log "         (steps 3-4 of doc/minnt.txt) on the tree first. Staging continues,"
+  st_log "         but patches targeting those paths will find no file."
+  return 0
+}
+
+# Hook dispatch, keyed on the tag column of order(). Keeping the drive loop in
+# order() (rather than a second hand-written list) means stage and bootstrap
+# can never disagree about which patch applies when.
+stage_pre() { # $1 = tag  $2 = tree
+  case "$1" in
+    common)     stage_prep_begin      "$2" ;;
+    cvidc-new)  stage_prep_cvidc_new  "$2" ;;
+    haxm)       stage_prep_haxm_pre   "$2" ;;
+    hyperv)     stage_prep_hyperv_pre "$2" ;;
+    adlib)      stage_prep_adlib_pre  "$2" ;;
+    vesa)       stage_prep_vesa_pre   "$2" ;;
+    vddmem)     stage_prep_vddmem_pre "$2" ;;
+  esac
+}
+stage_post() { # $1 = tag  $2 = tree
+  case "$1" in
+    minnt|old-src) stage_prep_core_done   "$2" ;;
+    haxm)          stage_prep_haxm_post   "$2" ;;
+    hyperv)        stage_prep_hyperv_post "$2" ;;
+  esac
+}
+stage_mid() { # $1 = tag  $2 = patchset name  $3 = tree
+  case "$1/$2" in
+    cvidc-new/cvidc-new) stage_prep_cvidc_new_mid "$3" ;;
+  esac
+}
+
+# --- subcommand: stage ------------------------------------------------------
+cmd_stage() {
+  local SRC="" DEST="" FORCE=0
+  SCOPE=all
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --src)   SRC="$2"; shift 2;;
+      --dest)  DEST="$2"; shift 2;;
+      --scope) SCOPE="$2"; shift 2;;
+      --eol)   GP_EOL="$2"; export GP_EOL; shift 2;;
+      --force) FORCE=1; shift;;
+      *) die "stage: unknown arg $1";;
+    esac
+  done
+  [ -n "$SRC" ]  || die "stage: --src DIR required (a PRISTINE, unpatched tree, e.g. .../minnt/base)"
+  [ -d "$SRC" ]  || die "stage: source dir not found: $SRC"
+  [ -n "$DEST" ] || die "stage: --dest DIR required (scratch tree to build; must not exist)"
+  case "$SCOPE" in core|all) ;; *) die "stage: --scope must be core or all";; esac
+  if [ -e "$DEST" ]; then
+    [ "$FORCE" = 1 ] || die "stage: $DEST exists (use --force to recreate)"
+    rm -rf "$DEST"
+  fi
+
+  st_log "copying pristine tree $SRC -> $DEST"
+  mkdir -p "$DEST"
+  cp -a "$SRC"/. "$DEST"/
+
+  # basepath.cmd picks the repo flavour from this marker file. Honour an
+  # explicit GP_REPO, otherwise detect it the same way.
+  if [ -z "${GP_REPO:-}" ]; then
+    if [ -f "$DEST/mvdm/softpc.new/obj.vdm/sources.inc" ]; then REPO=minnt; else REPO=old-src; fi
+    st_log "detected REPO=$REPO (override with GP_REPO=minnt|old-src)"
+  fi
+  stage_check_prereqs "$DEST"
+  decide_tree_eol "$DEST"
+  st_log "SCOPE=$SCOPE  PATCHBIN=$PATCHBIN  SEDBIN=$SEDBIN  tree EOL=$TREE_EOL"
+
+  local prev_tag="" count=0
+  while IFS=$'\t' read -r target tag name abs; do
+    if [ "$tag" != "$prev_tag" ]; then
+      [ -n "$prev_tag" ] && stage_post "$prev_tag" "$DEST"
+      st_log "== $tag"
+      stage_pre "$tag" "$DEST"
+      prev_tag="$tag"
+    fi
+    st_patch "$abs" "$DEST"
+    stage_mid "$tag" "$name" "$DEST"
+    count=$((count+1))
+  done < <(order)
+  [ -n "$prev_tag" ] && stage_post "$prev_tag" "$DEST"
+
+  st_log "staged $count patch(es) into $DEST"
+  st_log "this tree is equivalent to running patch.cmd on a pristine BASEPATH"
+  return 0
+}
+
 # --- subcommand: bootstrap --------------------------------------------------
 cmd_bootstrap() {
   local SRC="" MODE=patched FORCE=0
@@ -324,7 +719,7 @@ cmd_bootstrap() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --src) SRC="$2"; shift 2;;
-      --mode) MODE="$2"; shift 2;;        # patched (default) | clean
+      --mode) MODE="$2"; shift 2;;        # patched (default) | clean | scratch
       --scope) SCOPE="$2"; shift 2;;      # all (default) | core
       --eol) GP_EOL="$2"; export GP_EOL; shift 2;;   # crlf | lf -- force git storage EOL
       --force) FORCE=1; shift;;
@@ -333,7 +728,7 @@ cmd_bootstrap() {
   done
   [ -n "$SRC" ] || die "bootstrap: --src DIR required (the source tree = BASEPATH, e.g. ...\\nt\\private or ...\\minnt\\base)"
   [ -d "$SRC" ] || die "bootstrap: source dir not found: $SRC"
-  case "$MODE" in patched|clean) ;; *) die "bootstrap: --mode must be patched or clean";; esac
+  case "$MODE" in patched|clean|scratch) ;; *) die "bootstrap: --mode must be patched, clean or scratch";; esac
   case "$SCOPE" in core|all) ;; *) die "bootstrap: --scope must be core or all";; esac
   case "${GP_EOL:-}" in ""|crlf|lf) ;; *) die "bootstrap: --eol / GP_EOL must be crlf or lf";; esac
 
@@ -342,6 +737,23 @@ cmd_bootstrap() {
     rm -rf "$GITREPO"
   fi
   mkdir -p "$GITREPO"
+
+  # scratch = "I only have a pristine tree and the ntvdmpatch repo". Build the
+  # fully-patched tree ourselves (prep steps included -- see `stage`), then fall
+  # through to the ordinary patched-mode reverse-apply against it. That reuses
+  # the proven path instead of trying to teach the forward replay about the
+  # out-of-patch file surgery, which could never land in the base commit.
+  local STAGED=""
+  if [ "$MODE" = scratch ]; then
+    STAGED="${GP_STAGE_DIR:-$GITREPO.staged}"
+    log "mode scratch: staging a fully-patched tree at $STAGED"
+    local __scope_save="$SCOPE"          # cmd_stage always stages the full set
+    cmd_stage --src "$SRC" --dest "$STAGED" --force
+    SCOPE="$__scope_save"
+    SRC="$STAGED"; MODE=patched
+    log "mode scratch: staging done, continuing as --mode patched"
+    log "  (the staged tree is kept at $STAGED -- delete it when you no longer need it)"
+  fi
 
   log "MODE=$MODE  SCOPE=$SCOPE  REPO=$REPO  SRC=$SRC  GITREPO=$GITREPO"
   log "PATCHBIN=$PATCHBIN  DIFFBIN=$DIFFBIN"
@@ -496,8 +908,34 @@ cmd_bootstrap() {
   log "replaying patches forward (one commit each)..."
   local count=0
   while IFS=$'\t' read -r target tag name abs; do
+    # A patch whose files are ALL frozen has nothing left to apply: generate
+    # will lift its hunks verbatim from the saved original. It still needs a
+    # commit carrying the Target: trailer, so record an empty one rather than
+    # treating the missing diff as an error. No current patch hits this; the
+    # former experimental/hyperv/minnt/build.patch did, because its only file,
+    # mvdm\v86\dirs, was clobbered by haxm's overlay and could not be inverted.
+    local all_frozen=0
+    if [ -s "$FROZEN" ] && [ -z "$(patch_filter "$abs" drop "$FROZEN")" ]; then
+      all_frozen=1
+      log "  $tag/$name: all files frozen, recording an empty commit (hunks carried verbatim)"
+    fi
     if ! apply_forward "$abs" "$GITREPO" "$FROZEN"; then
-      die "forward-apply FAILED for $abs (target $target)"
+      log "forward-apply FAILED for ${abs#$PATCHROOT/} (target $target)"
+      # Roll the worktree back to the last good commit so the per-file dry
+      # runs below report the real mismatch instead of the half-applied mess.
+      git_q checkout -q -- . 2>/dev/null || true
+      git_q clean -qfd 2>/dev/null || true
+      diagnose_apply "$abs" "$GITREPO" "$FROZEN"
+      die "forward-apply FAILED for $abs (target $target)
+  A file marked ABSENT above exists in no pristine tree of this flavour. Either
+  patch.cmd creates it outside the patches, by copying/renaming (e.g.
+  experimental\\cvidc-new\\patch.cmd materialises mvdm\\softpc.new\\base\\cvidcnew
+  before cvidc-new.patch edits it), or it belongs to the other repo layout
+  (mvdm\\dpmi\\486\\*.asm is old-src only; check REPO=$REPO is right).
+  --mode clean knows about neither. Use instead:
+      $0 bootstrap --src <PRISTINE> --mode scratch --force
+  which replays patch.cmd's prep steps and patches into a scratch tree first
+  (see '$0 stage'), or --mode patched against an already-built tree."
     fi
     # Re-normalise the touched files so every patch commit stores blobs in the
     # same EOL as base. util/patch.exe preserves the patch's EOL (CRLF), GNU
@@ -513,14 +951,15 @@ cmd_bootstrap() {
     # (e.g. patch tool returned 0 without touching the file). Fail with a
     # message that says which patch and where to look, not just "nothing to
     # commit, working tree clean".
-    if git_q diff --cached --quiet; then
+    if [ "$all_frozen" = 0 ] && git_q diff --cached --quiet; then
+      local __first; __first=$(files_in_patch "$abs" | head -1)
       die "forward-apply of $target produced NO diff.
   This usually means the earlier reverse-apply of this patch silently no-op'd:
   the base tree still has this patch's changes on top, so forward-apply says
   'already applied' and stages nothing.
   Check the previous state:   git -C $GITREPO log --oneline
-  Inspect one target file:    git -C $GITREPO show HEAD:$(files_in_patch \"$abs\" | head -1)
-  Compare with the built src: diff -u $SRC/$(files_in_patch \"$abs\" | head -1) $GITREPO/$(files_in_patch \"$abs\" | head -1) | head -30"
+  Inspect one target file:    git -C $GITREPO show HEAD:$__first
+  Compare with the built src: diff -u $SRC/$__first $GITREPO/$__first | head -30"
     fi
     local filelist; filelist=$(files_in_patch "$abs" | paste -sd';' -)
     local pstyle; pstyle=$(patch_style "$abs")
@@ -528,7 +967,8 @@ cmd_bootstrap() {
     # Subject = "<tag>/<name>" so it is unique and self-describing in git log
     # (a bare basename like "ccpu" exists in both common and minnt). Target: is
     # still the authoritative key generate uses.
-    git_q commit -q -F - <<EOF
+    local __empty=""; [ "$all_frozen" = 1 ] && __empty="--allow-empty"
+    git_q commit -q $__empty -F - <<EOF
 $tag/$name
 
 Target: $target
@@ -687,6 +1127,11 @@ cmd_verify() {
   local tmp; tmp=$(mktemp -d)
   local base; base=$(git_q rev-list --max-parents=0 HEAD)
   git_q archive "$base" | tar -x -C "$tmp"
+  # apply_forward aligns the patch's content bytes to $TREE_EOL; without this
+  # the variable is unset here and CRLF patches are fed verbatim at an LF base
+  # (or vice versa), so every single hunk mismatches. Decide it from the base
+  # we just extracted -- on the usual all-CRLF tree this changes nothing.
+  decide_tree_eol "$tmp"
 
   # Apply the regenerated patches in the order the commits sit in git history,
   # each Target once. Driving this from the commits (not from order()) keeps
@@ -954,11 +1399,12 @@ cmd_reflow() {
 }
 
 # --- dispatch ---------------------------------------------------------------
-[ $# -ge 1 ] || die "usage: $0 {order|files|bootstrap|generate|verify|newfiles|add-source|reflow} [opts]"
+[ $# -ge 1 ] || die "usage: $0 {order|files|stage|bootstrap|generate|verify|newfiles|add-source|reflow} [opts]"
 cmd="$1"; shift
 case "$cmd" in
   order)      order ;;
   files)      all_files ;;
+  stage)      cmd_stage "$@" ;;
   bootstrap)  cmd_bootstrap "$@" ;;
   generate)   cmd_generate "$@" ;;
   verify)     cmd_verify "$@" ;;

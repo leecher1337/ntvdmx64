@@ -597,4 +597,138 @@ run_gpo generate --check >/dev/null && ok "generate --check succeeds with two co
 grep -q 'L02_foo' "$PRo/experimental/vesa/foo.patch" && ok "foo.patch retained original edit (L02_foo)" || bad "foo.patch LOST original edit (last-write-wins overwrite regressed)"
 grep -q 'L04_N' "$PRo/experimental/vesa/foo.patch" && ok "foo.patch contains new edit (L04_N)" || bad "foo.patch missing new edit"
 
+# ===========================================================================
+echo; echo "########## TEST P: stage/scratch runs patch.cmd's prep steps ##########"
+# experimental/cvidc-new is the case no --mode clean can ever satisfy: its
+# patch.cmd materialises base\cvidcnew by copying the ALREADY PATCHED cvidc
+# headers, and only then does cvidc-new.patch edit them. Reproduce that shape:
+# a core patch edits cvidc\evid_c.h, the module patch edits cvidcnew\evid_c.h
+# with the post-core content as context. Also give the module patch a UTF-8
+# BOM, which used to hide its first file segment from every awk parser.
+PRp="$T/prp"; PRIp="$T/prip/private"
+mkdir -p "$PRp/patches/common" "$PRp/patches/minnt" \
+         "$PRp/experimental/cvidc-new/src" \
+         "$PRIp/mvdm/softpc.new/base/cvidc" "$PRIp/mvdm/softpc.new/obj.vdm"
+{ for i in $(seq -f '%02g' 1 12); do echo "E$i"; done; } > "$PRIp/mvdm/softpc.new/base/cvidc/evid_c.h"
+cp "$PRIp/mvdm/softpc.new/base/cvidc/evid_c.h" "$PRIp/mvdm/softpc.new/base/cvidc/evidfunc.h"
+# Marker file for the "xcopy src" half of the prep, and the obj.vdm sed target.
+echo "/* from experimental/cvidc-new/src */" > "$PRp/experimental/cvidc-new/src/sevid000.c"
+printf 'SOURCES=..\\cvidc\\x.c\n' > "$PRIp/mvdm/softpc.new/obj.vdm/sources.inc"   # also marks REPO=minnt
+
+# core patch: cvidc\evid_c.h  E03 -> E03_core
+cp "$PRIp/mvdm/softpc.new/base/cvidc/evid_c.h" "$T/p_old"; cp "$T/p_old" "$T/p_new"
+sed -i '3s/E03/E03_core/' "$T/p_new"
+{ mkhdr mvdm/softpc.new/base/cvidc/evid_c.h; diff --normal "$T/p_old" "$T/p_new" || true; } \
+  > "$PRp/patches/common/core.patch"
+# module patch: cvidcnew\evid_c.h  E09 -> E09_mod, on top of the core edit.
+cp "$T/p_new" "$T/p_old2"; cp "$T/p_old2" "$T/p_new2"
+sed -i '9s/E09/E09_mod/' "$T/p_new2"
+{ printf '\xef\xbb\xbf'
+  mkhdr mvdm/softpc.new/base/cvidcnew/evid_c.h; diff --normal "$T/p_old2" "$T/p_new2" || true
+} > "$PRp/experimental/cvidc-new/cvidc-new.patch"
+
+run_gpp() { GP_PATCHROOT="$PRp" GP_GITREPO="$T/repop" bash "$GP" "$@"; }
+
+# order() must see the BOM'd patch's file at all.
+run_gpp files | grep -q 'cvidcnew/evid_c.h' \
+  && ok "BOM'd patch header is parsed (cvidcnew/evid_c.h listed)" \
+  || bad "UTF-8 BOM still hides the first file segment from files_in_patch"
+
+run_gpp stage --src "$PRIp" --dest "$T/stagedp" --force >/dev/null 2>&1 \
+  || bad "stage returned non-zero"
+ST="$T/stagedp/mvdm/softpc.new"
+[ -f "$ST/base/cvidcnew/sevid000.c" ] \
+  && ok "stage xcopied experimental/cvidc-new/src into base\\cvidcnew" \
+  || bad "stage did not create base\\cvidcnew from the module src tree"
+grep -q 'E03_core' "$ST/base/cvidcnew/evid_c.h" \
+  && ok "cvidcnew was seeded from the PATCHED cvidc (core edit present)" \
+  || bad "cvidcnew\\evid_c.h lacks the core patch's edit (copied too early?)"
+grep -q 'E09_mod' "$ST/base/cvidcnew/evid_c.h" \
+  && ok "module patch applied on top inside cvidcnew" \
+  || bad "cvidc-new.patch did not apply in the staged tree"
+grep -q 'cvidcnew' "$ST/obj.vdm/sources.inc" \
+  && ok "obj.vdm sources.inc rewritten to cvidcnew (patch.cmd's sed)" \
+  || bad "the \\cvidc\\ -> \\cvidcnew\\ sed did not run"
+
+# The point of it all: bootstrap straight off the clean tree.
+run_gpp bootstrap --src "$PRIp" --mode scratch --force >/dev/null 2>&1 \
+  || bad "bootstrap --mode scratch failed on a clean tree"
+run_gpp generate --check >/dev/null 2>&1 \
+  && ok "scratch bootstrap round-trips (generate --check OK)" \
+  || bad "generate/verify failed after --mode scratch"
+# ...and --mode clean must still fail on the same tree, with a usable message.
+clean_out=$(run_gpp bootstrap --src "$PRIp" --mode clean --force 2>&1 || true)
+printf '%s' "$clean_out" | grep -q 'per-file dry run' \
+  && ok "--mode clean failure now prints the per-file diagnosis" \
+  || bad "no diagnosis printed for the clean-mode failure"
+
+# ===========================================================================
+echo; echo "########## TEST Q: experimental/hyperv is in the apply order ##########"
+# Against the REAL patch root, if this checkout has the hyperv module.
+REALPR="$(cd "$HERE/../.." && pwd)"
+if [ -d "$REALPR/experimental/hyperv/minnt" ]; then
+  real_order=$(GP_PATCHROOT="$REALPR" GP_REPO=minnt bash "$GP" order | cut -f2 | awk '!seen[$0]++' | paste -sd, -)
+  case ",$real_order," in
+    *,hyperv,*) ok "hyperv tier present in order(): $real_order" ;;
+    *) bad "hyperv missing from order(): $real_order" ;;
+  esac
+  case "$real_order" in
+    *haxm,hyperv*) ok "hyperv applies after haxm (timer.patch edits haxm's nt_timer.c)" ;;
+    *) bad "hyperv is not immediately after haxm: $real_order" ;;
+  esac
+  # Every .patch under experimental/hyperv/minnt must be enumerated -- don't name
+  # one, the set changes (build.patch was dropped when mvdm\v86\dirs became
+  # DIRS= $(V86MON)).
+  n_hv_disk=$(ls -1 "$REALPR"/experimental/hyperv/minnt/*.patch 2>/dev/null | wc -l | tr -d ' ')
+  n_hv_ord=$(GP_PATCHROOT="$REALPR" GP_REPO=minnt bash "$GP" order | cut -f1 \
+             | grep -c '^experimental/hyperv/minnt/.*\.patch$' || true)
+  [ "$n_hv_disk" -gt 0 ] && [ "$n_hv_disk" = "$n_hv_ord" ] \
+    && ok "all $n_hv_ord hyperv/minnt/*.patch enumerated" \
+    || bad "hyperv patch count mismatch: $n_hv_disk on disk, $n_hv_ord in order()"
+  # No .patch in the tree may carry a UTF-8 BOM -- util/patch.exe skips that
+  # file segment silently, so the hunks never reach the build.
+  bomf=""
+  for f in $(GP_PATCHROOT="$REALPR" GP_REPO=minnt bash "$GP" order | cut -f4); do
+    if [ "$(head -c 3 "$f" | od -An -tx1 | tr -d ' ')" = "efbbbf" ]; then bomf="$bomf ${f#$REALPR/}"; fi
+  done
+  [ -z "$bomf" ] && ok "no .patch file starts with a UTF-8 BOM" \
+                 || bad "UTF-8 BOM found (first file segment will be skipped):$bomf"
+else
+  ok "skipped (no experimental/hyperv in this checkout)"
+fi
+
+echo; echo "########## TEST R: experimental/vesa order is explicit, not alphabetical ##########"
+# vesa.patch introduces the banked V7/VBE support and vesa-lfb.patch builds the
+# VBE 2.0 linear frame buffer on top of it, so the order is load-bearing -- and
+# it is NOT alphabetical: '-' is 0x2D, '.' is 0x2E, so a glob sorts "vesa-lfb"
+# FIRST and silently inverts the dependency. That fails quietly (hunks land at
+# wrong offsets in v7_video.c / vga_prts.c) rather than erroring, so pin it.
+# Synthetic first, so the rule stays covered in a checkout without the module.
+PRv="$T/prv"; mkdir -p "$PRv/patches/common" "$PRv/patches/minnt" "$PRv/experimental/vesa"
+for n in vesa vesa-lfb zz-later; do
+  printf -- '--- NT4\\private\\mvdm\\v\\v.c\n+++ nt\\private\\mvdm\\v\\v.c\n1c1\n< a\n---\n> b\n' \
+    > "$PRv/experimental/vesa/$n.patch"
+done
+v_ord=$(GP_PATCHROOT="$PRv" GP_REPO=minnt GP_SCOPE=all bash "$GP" order | cut -f3 | paste -sd, -)
+[ "$v_ord" = "vesa,vesa-lfb,zz-later" ] \
+  && ok "vesa order is explicit, later additions follow: $v_ord" \
+  || bad "vesa order wrong (expected vesa,vesa-lfb,zz-later): $v_ord"
+
+# ...and on the real tree, if this checkout has both.
+if [ -f "$REALPR/experimental/vesa/vesa.patch" ] && [ -f "$REALPR/experimental/vesa/vesa-lfb.patch" ]; then
+  real_v=$(GP_PATCHROOT="$REALPR" GP_REPO=minnt bash "$GP" order | cut -f3 \
+           | grep -E '^vesa(-lfb)?$' | paste -sd, -)
+  [ "$real_v" = "vesa,vesa-lfb" ] \
+    && ok "real tree: vesa before vesa-lfb" \
+    || bad "real vesa order wrong (expected vesa,vesa-lfb): $real_v"
+fi
+
+# vddmem runs last in patch.cmd -- nothing may be emitted after it.
+if [ -d "$REALPR/experimental/vddmem" ]; then
+  last_tag=$(GP_PATCHROOT="$REALPR" GP_REPO=minnt bash "$GP" order | cut -f2 | tail -1)
+  [ "$last_tag" = vddmem ] \
+    && ok "vddmem is the last tier in order()" \
+    || bad "last tier is '$last_tag', expected vddmem"
+fi
+
 echo; echo "ALL TESTS PASSED"
