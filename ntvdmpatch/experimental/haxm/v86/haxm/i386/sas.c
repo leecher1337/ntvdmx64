@@ -1992,13 +1992,13 @@ Return Value:
 #ifdef EGG
 	/*
 	 * VIDEO destination: per-byte read+write loop. Mirrors the per-instruction
-	 * REP MOVSB exactly — sas_PR8 dispatches VIDEO src through the cvidc byte
+	 * REP MOVSB exactly -- sas_PR8 dispatches VIDEO src through the cvidc byte
 	 * read handler (loads latches), sas_store dispatches VIDEO dst through the
 	 * cvidc byte write handler (correct mark_byte, correct plane distribution
 	 * in all chain modes).
 	 *
 	 * Replaces the buggy bulk VIDEO -> VIDEO move below (the (Source-base)*2+base
-	 * hack documented in the original comment) and gives RAM→VIDEO byte ops
+	 * hack documented in the original comment) and gives RAM->VIDEO byte ops
 	 * the proper per-element dispatch instead of a raw-byte sas_stores loop.
 	 *
 	 * Skipping CPU decode/commit overhead still wins from fast_rep_movs.
@@ -2118,7 +2118,7 @@ Return Value:
 	 * VIDEO destination: per-word read+write loop. sas_storew dispatches
 	 * through the cvidc word-write handler (UCWWRTF / chain-mode variants);
 	 * NOT equivalent to two byte writes in chain-2 / Mode-X (see C2MXWWRTF
-	 * in sevid000.h — second byte goes to +3, not +1). Also gives correct
+	 * in sevid000.h -- second byte goes to +3, not +1). Also gives correct
 	 * latch-load semantics for VIDEO src via sas_PR16. Replaces the buggy
 	 * bulk VIDEO -> VIDEO dispatch below.
 	 */
@@ -3264,7 +3264,7 @@ sas_PRWS IFN3(PHY_ADDR, Source, PHY_ADDR, Destination, PHY_ADDR, Length)
 #ifdef EGG
 	/*
 	 * VIDEO destination: per-byte read+write loop. Same correctness
-	 * argument as in sas_move_bytes_forward — bulk VIDEO -> VIDEO path
+	 * argument as in sas_move_bytes_forward -- bulk VIDEO -> VIDEO path
 	 * mishandles latch semantics and plane distribution, and bulk
 	 * RAM -> VIDEO via sas_PWS doesn't go through cvidc byte dispatch.
 	 * Per-element via sas_PR8 + sas_PW8 mirrors the per-instruction

@@ -1768,7 +1768,7 @@ BOOL hyperv_inject_interrupt(uint32_t vector)
     pi.InterruptionPending = 1;
     pi.InterruptionType    = WHvX64PendingInterrupt;
     pi.InterruptionVector  = vector;
-    /* DeliverErrorCode = 0 — external IRQs do not push an error code. */
+    /* DeliverErrorCode = 0 -- external IRQs do not push an error code. */
     vals[0].PendingInterruption.AsUINT64 = pi.AsUINT64;
 
     hr = WHvSetVirtualProcessorRegisters(g_Partition, g_VpIndex,

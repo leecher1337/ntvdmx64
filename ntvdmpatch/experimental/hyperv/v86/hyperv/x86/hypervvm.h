@@ -506,7 +506,7 @@ void  hyperv_fetch(uint32_t groups);
 void  hyperv_flush(void);
 void  hyperv_mark_dirty(uint32_t groups);
 
-/* Convenience wrappers — push/pull EVERY group.  Used by the task-switch
+/* Convenience wrappers -- push/pull EVERY group.  Used by the task-switch
  * handler (which touches all of state) and by diagnostic dumps.  Equivalent
  * to hyperv_mark_dirty(REG_GROUP_ALL); hyperv_flush(); and
  * hyperv_fetch(REG_GROUP_ALL) respectively. */

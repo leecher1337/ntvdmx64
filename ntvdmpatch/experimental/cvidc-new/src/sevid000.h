@@ -147,14 +147,14 @@
 
 
 /*
- * Inline mark macros — replace the per-write indirect function-pointer
+ * Inline mark macros -- replace the per-write indirect function-pointer
  * call through GDP->VGAGlobals.mark_byte/word/string with a switch on
  * the small ev_mark_type tag (set once at mode-change by setMarkPointers
  * in ev_glue.c). Bodies mirror S_2126_SimpleMark / S_2127_CGAMarkByte /
  * S_2128_CGAMarkWord / S_2130_CGAMarkString / S_2131_UnchainedMarkByte /
  * S_2132_UnchainedMarkWord / S_2134_UnchainedMarkString exactly.
  * UNCHAINED_MARK and CHAIN_4_MARK share a body (Chain4 originally just
- * delegated to Unchained — S_2135_Chain4MarkByte calls S_2131_UnchainedMarkByte).
+ * delegated to Unchained -- S_2135_Chain4MarkByte calls S_2131_UnchainedMarkByte).
  *
  * The mark constants SIMPLE_MARK / CGA_MARK / UNCHAINED_MARK / CHAIN_4_MARK
  * come from evid_c.h. ev_mark_type lives outside the GDP struct because

@@ -1,4 +1,4 @@
-﻿/*++
+/*++
 
 Copyright (c) 2019  leecher@dose.0wnz.at
 Copyright (c) 2026  leecher@dose.0wnz.at  (Hyper-V / WHP port)
@@ -388,7 +388,7 @@ hax_MapViewOfSection(IN HANDLE SectionHandle,
 #define VRAM_GRAPHICS_SELFHEAL 1
 
 /* Minimum gap between visible host-surface blits (host_graphics_tick), in
- * ms.  ~15 ms ≈ 66 Hz.  Decouples the expensive blit from the per-exit VRAM
+ * ms.  ~15 ms ~= 66 Hz.  Decouples the expensive blit from the per-exit VRAM
  * sync; see haxm_sync_vram(). */
 #define VRAM_BLIT_INTERVAL_MS 15
 static DWORD s_vram_last_blit  = 0;
@@ -1896,10 +1896,10 @@ Return Value:
 #ifdef EGG
 	/*
 	 * VIDEO destination: per-byte read+write loop. Mirrors per-instruction
-	 * REP MOVSB — sas_PR8 dispatches VIDEO src through the cvidc byte read
+	 * REP MOVSB -- sas_PR8 dispatches VIDEO src through the cvidc byte read
 	 * handler (loads latches), sas_store dispatches VIDEO dst through the
 	 * cvidc byte write handler (correct mark_byte, correct plane semantics
-	 * in all chain modes). Replaces the buggy bulk VIDEO→VIDEO path below.
+	 * in all chain modes). Replaces the buggy bulk VIDEO->VIDEO path below.
 	 */
 	dest_phy = Destination;
 	if (getPG())
@@ -2016,8 +2016,8 @@ Return Value:
 	 * VIDEO destination: per-word read+write loop. sas_storew dispatches
 	 * through the cvidc word-write handler (UCWWRTF / chain-mode variants);
 	 * NOT equivalent to two byte writes in chain-2 / Mode-X (see C2MXWWRTF
-	 * in sevid000.h — second byte goes to +3, not +1). Replaces the buggy
-	 * bulk VIDEO→VIDEO dispatch below.
+	 * in sevid000.h -- second byte goes to +3, not +1). Replaces the buggy
+	 * bulk VIDEO->VIDEO dispatch below.
 	 */
 	dest_phy = Destination;
 	if (getPG())
@@ -3144,9 +3144,9 @@ sas_PRWS IFN3(PHY_ADDR, Source, PHY_ADDR, Destination, PHY_ADDR, Length)
 #ifdef EGG
 	/*
 	 * VIDEO destination: per-byte read+write loop. Same correctness
-	 * argument as in sas_move_bytes_forward — bulk VIDEO→VIDEO path
+	 * argument as in sas_move_bytes_forward -- bulk VIDEO->VIDEO path
 	 * mishandles latch semantics and plane distribution, and bulk
-	 * RAM→VIDEO via sas_PWS doesn't go through cvidc byte dispatch.
+	 * RAM->VIDEO via sas_PWS doesn't go through cvidc byte dispatch.
 	 * Per-element via sas_PR8 + sas_PW8 mirrors the per-instruction
 	 * REP MOVSB write semantics.
 	 */
