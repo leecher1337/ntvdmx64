@@ -22,6 +22,9 @@ ccpu_optim_sas.patch- Optimizes CCPU string operations to plug into
 console.patch       - Fixes console startup bug that would otherwise not init
                       colors of console properly and would therefore cause
                       black chars on black screen.
+conshandsoff.patch  - Fixes a problem where a console that gets initiated
+                      from a batch-file but loads a driver like ANSI.sYS in
+                      config.nt doesn't display console output correctly
 comments.patch      - Adds back the fun to MINNT source where some lamers
                       removed all filthy comments and even the easteregg in 
                       YODA
@@ -41,6 +44,9 @@ declaration.patch   - In cdecl calling convention, prototypes of functions
 dpmf.patch          - GetLongPathNameW signature is no good
 dpmi.patch          - Patches to DPMI sourcecode (MINNT and old-src need to
                       use the same old DPMI code from old-src).
+dpmifatds.patch     - Allows setting the DPMI limit to 0xFFFFFFFF in order
+                      to make programs like Quake work (doesn't work on
+                      V86 monitor due to the use of LDT!)
 dpmimem.patch       - Patches DPMI default mem size to 16MB under DOS and
                       adds code to get requested DPMI memory size from .PIF
                       file, as well as a registry key to set global size of 

@@ -1,0 +1,361 @@
+--- NT4\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
++++ nt\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
+60a61
+> #include <nt_vddcap.h>
+403a405,412
+> 
+> 	/* If vddmem0 (x86_sas_init in nt_mem.c) didn't manage to map guest
+> 	 * linear 0 at real host VA 0 -- the normal case on Windows 8+, which
+> 	 * refuses to commit memory below 0x10000 -- arm the fault-and-emulate
+> 	 * fallback so raw VDD pointer access into low DOS memory still works.
+> 	 * No-op if vddmem0 succeeded (VddZeroPageActive is already TRUE). */
+> 	vdd_capture_init();
+> 
+--- NT4\private\mvdm\softpc.new\base\dos\emm_mngr.c
++++ nt\private\mvdm\softpc.new\base\dos\emm_mngr.c
+1031a1032,1035
+> 
+> 	/* No-op unless vddmem0 has mapped guest linear 0 at host VA 0
+> 	 * (VddZeroPageActive) -- see host_lim_guard_page (nt_emm.c). */
+> 	host_lim_guard_page( segment, TRUE );
+1049a1054
+> 	host_lim_guard_page( segment, FALSE );
+1066a1072
+> 		host_lim_guard_page( segment, FALSE );
+--- NT4\private\mvdm\softpc.new\base\inc\emm.h
++++ nt\private\mvdm\softpc.new\base\inc\emm.h
+268a269,270
+> IMPORT void	host_lim_guard_page	IPT2(unsigned short, segment,
+> 			int, multi_mapped);
+--- NT4\private\mvdm\softpc.new\host\src\nt_emm.c
++++ nt\private\mvdm\softpc.new\host\src\nt_emm.c
+59a60
+> #include "nt_vddcap.h"		/* VddZeroPageActive -- see host_lim_guard_page */
+441a443,545
+> }
+> 
+> /*
+> ===========================================================================
+> 
+> FUNCTION	: host_lim_guard_page
+> 
+> PURPOSE		: guard/unguard the RAW (zero-based) DOS linear address of a
+> 		LIM physical page-frame slot -- i.e. exactly the address a
+> 		badly-written VDD dereferences assuming guest linear == host
+> 		VA -- for the duration it is multi-mapped (the same EM page
+> 		visible at more than one slot at once).  Only meaningful, and
+> 		only called with any effect, when vddmem0 (nt_mem.c's
+> 		x86_sas_init) has mapped that raw address range as real,
+> 		correctly-backed memory (VddZeroPageActive); a no-op
+> 		otherwise.
+> 
+> DESCRIPTION	: The address guarded here is deliberately segment<<4, NOT
+> 		Start_of_M_area+segment<<4.  Start_of_M_area is where guest
+> 		code (CCPU) and the rest of the host correctly access this
+> 		same memory, and must never be touched -- interfering with it
+> 		would risk breaking CCPU's own interpreter, which reads and
+> 		writes it directly. The only thing this guards against is a
+> 		VDD dereferencing the raw, zero-based address directly, which
+> 		is a *different* address from Start_of_M_area+segment<<4
+> 		whenever the two aren't numerically identical.  They happen
+> 		to coincide today only because this is called exclusively
+> 		under VddZeroPageActive, where Start_of_M_area is host VA 0 --
+> 		but that's a property of the current caller, not something
+> 		this function should assume by computing through
+> 		Start_of_M_area.  Once the planned conventional-memory mirror
+> 		exists (Start_of_M_area elsewhere, with a *separate* mapping
+> 		making raw addresses >=0x10000 independently valid), the two
+> 		will diverge for any page-frame segment placed in that range,
+> 		and computing through Start_of_M_area would silently guard
+> 		the wrong address -- some unrelated byte of NTVDM's own
+> 		buffer -- while leaving the actual raw address a VDD touches
+> 		unguarded.  Computing the raw address directly is correct
+> 		either way and never needs revisiting when that lands.
+> 
+> 		When VddZeroPageActive is FALSE, this has nothing to do:
+> 		nt_vddcap.c's VEH already permanently reserves this same raw
+> 		address range (it's exactly the range a badly-written VDD
+> 		would dereference), and anything caught there already gets
+> 		correctly redirected through sas_PW8/sas_PR8 -- which already
+> 		invokes LIM_b_write/patch_pages for a multi-mapped page.
+> 
+> 		When VddZeroPageActive is TRUE, though, this raw address is
+> 		real, correctly mapped memory with no fault at all -- that's
+> 		normally the whole point of vddmem0 (no VEH needed, badly-
+> 		written VDDs just work) -- but for a page that happens to be
+> 		multi-mapped at that exact moment, "just works" is wrong: the
+> 		write reaches only the one copy it touched, never sas_PW8, so
+> 		LIM_b_write's propagation to the other mapped copies
+> 		(emm_mngr.c) silently never happens.
+> 
+> 		connect_MM_LIM_page/disconnect_MM_LIM_page (emm_mngr.c)
+> 		already mark this exact transition via sas_connect_memory's
+> 		SAS_RAM <-> SAS_MM_LIM type change; this does the matching
+> 		thing to the raw address's protection for just that window,
+> 		so a raw VDD access during it faults instead of silently
+> 		writing only one of the mapped copies, and gets caught and
+> 		correctly redirected through sas_PW8/sas_PR8 by nt_vddcap.c's
+> 		vectored exception handler.
+> 
+> 		VirtualProtect changes protection on already-committed
+> 		memory at native page granularity; unlike NtMapViewOfSection
+> 		it was never subject to the 64K allocation-granularity limit,
+> 		so this needs no special flag and works regardless of where
+> 		the page-frame segment is configured.
+> 
+> 		VddZeroPageActive can only ever be TRUE inside nt_mem.c's
+> 		CPU_40_STYLE (CCPU-only) code path, so this is structurally
+> 		inert on a MONITOR build even if one is ever built again --
+> 		no separate #ifdef MONITOR guard needed.  (Moot in practice:
+> 		connect_MM_LIM_page/disconnect_MM_LIM_page, the only callers,
+> 		don't compile under MONITOR at all.  A stub is still provided
+> 		in x86_emm.c for defense in depth.)
+> 
+> RETURNED STATUS	: none
+> 
+> =========================================================================
+> */
+> 
+> GLOBAL VOID host_lim_guard_page(unsigned short segment, BOOL multi_mapped)
+> {
+> 	PVOID base;
+> 	DWORD old_protect;
+> 
+> 	if (!VddZeroPageActive)
+> 		return;
+> 
+> 	/* Deliberately NOT Start_of_M_area-relative -- see DESCRIPTION above. */
+> 	base = (PVOID)(ULONG_PTR)((ULONG)segment << 4);
+> 	if (!VirtualProtect(base, EMM_PAGE_SIZE,
+> 			multi_mapped ? PAGE_NOACCESS : PAGE_READWRITE,
+> 			&old_protect)) {
+> 		char b[128];
+> 		wsprintfA(b, "VDDCAP: LIM guard %s failed for segment %04X (gle=%u)",
+> 			  multi_mapped ? "on" : "off",
+> 			  (unsigned)segment, (unsigned)GetLastError());
+> 		OutputDebugStringA(b);
+> 	}
+--- NT4\private\mvdm\softpc.new\host\src\nt_mem.c
++++ nt\private\mvdm\softpc.new\host\src\nt_mem.c
+44a45
+> #include "nt_vddcap.h"
+255c256
+< 		/* Mapping to address 0 seems to have failed in the loader, 
+---
+> 		/* Mapping to address 0 seems to have failed in the loader,
+262a264,272
+> 		 *
+> 		 * UPDATE: that's still true for VDD *correctness* -- nt_vddcap.c's
+> 		 * capture-and-emulate mechanism is what actually makes those VDDs
+> 		 * work now, regardless of what happens here. What mapping >64k
+> 		 * *does* still buy us is speed: without it, every conventional-
+> 		 * memory access a VDD makes costs a trap+decode+emulate round
+> 		 * trip; with it, that whole (overwhelmingly common) range becomes
+> 		 * ordinary, natively-mapped memory with no VEH involvement at
+> 		 * all. See x86_sas_init_mirror() below.
+270a281,396
+> 
+> /*
+>  * x86_sas_init_mirror
+>  *
+>  * Fallback for when x86_sas_init() itself fails (the low 64K can't be
+>  * mapped -- the normal case on Windows 8+) but the loader still reserved
+>  * 0x10000 and up (createuserproc.c's RTL_USER_PROC_RESERVE_16MB block
+>  * reserves 0x10000-640K, 640K-1024K and 1MB+ unconditionally, regardless
+>  * of whether the low-64K sub-reservation succeeded).
+>  *
+>  * Backs Start_of_M_area with a section object instead of a plain
+>  * VirtualAlloc buffer, and maps a second view of that same section --
+>  * section offset 0x10000 onward -- at the numerically matching raw host
+>  * VA 0x10000. Guest linear address X (for X in [0x10000, 640K)) is then
+>  * simultaneously:
+>  *   - Start_of_M_area + X, exactly as every other backend already
+>  *     addresses it (CCPU's own interpreter, sas_PW8/sas_PR8, ...), and
+>  *   - host VA X directly, exactly what a VDD assuming guest linear ==
+>  *     host VA dereferences.
+>  * Both views are the same physical pages, so there is nothing to keep in
+>  * sync -- a write through either is immediately visible through the
+>  * other. This is a genuinely different address than the low-64K case
+>  * above: there we return VDM_BASE_ADDRESS (effectively 0) and the guest's
+>  * *whole* address space starts there; here Start_of_M_area stays wherever
+>  * the section's primary view happens to land, and only the mirror view at
+>  * 0x10000 is numerically special.
+>  *
+>  * Returns the (non-zero) base of the primary view on success -- treat
+>  * exactly like a normal intelMem pointer, no VDM_BASE_ADDRESS-style
+>  * masking needed, this was never mapped at address 0/1. NULL if nothing
+>  * useful could be done, in which case the caller falls back to today's
+>  * ordinary anonymous VirtualAlloc (unaffected by anything in this
+>  * function -- it always either fully succeeds or touches nothing).
+>  */
+> LOCAL
+> IU8*
+> x86_sas_init_mirror(
+>     IN sys_addr Size
+>     )
+> {
+> 	MEMORY_BASIC_INFORMATION mbi;
+> 	HANDLE hSection;
+> 	IU8 *base;
+> 	SIZE_T mirrorLimit, mirrorSize;
+> 
+> 	/* Is 0x10000 itself reserved by the loader? Independent of whether
+> 	 * address 1 was -- createuserproc.c reserves 0x10000+ unconditionally
+> 	 * now, specifically so this can still be attempted even when the low
+> 	 * 64K (necessarily) failed. */
+> 	if (!VirtualQuery((LPCVOID)0x10000, &mbi, sizeof(mbi)) ||
+> 		!(mbi.State & MEM_RESERVE))
+> 		return NULL;
+> 
+> 	/* Back the whole guest address space with one pagefile-backed section
+> 	 * so a second, numerically-correct view of part of it can be created
+> 	 * below. Pagefile-backed sections take their full commit charge
+> 	 * up front rather than growing lazily the way the plain VirtualAlloc
+> 	 * fallback does -- acceptable here: this path only engages once the
+> 	 * loader has already committed real address space to us, so a fixed
+> 	 * up-front commit charge for guest RAM is not a heavier ask than the
+> 	 * scenario already implies. */
+> 	hSection = CreateFileMapping(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+> 	                              0, (DWORD)Size, NULL);
+> 	if (!hSection)
+> 		return NULL;
+> 
+> 	base = (IU8 *)MapViewOfFile(hSection, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+> 	if (!base) {
+> 		CloseHandle(hSection);
+> 		return NULL;
+> 	}
+> 
+> 	/* Mirror covers conventional memory only (0x10000-640K) -- HMA/video/
+> 	 * UMB/LIM-page-frame and the A20 wrap deliberately stay off the
+> 	 * mirror (see the design discussion this is based on: LIM bank-
+> 	 * switching and video's CVIDC dispatch both need every access to go
+> 	 * through sas_PW8/sas_PR8, which a native mapping would bypass).
+> 	 * nt_vddcap.c keeps trapping those ranges exactly as it does when
+> 	 * this function isn't in play at all. */
+> 	mirrorLimit = (SIZE_T)((Size < (640 * 1024)) ? Size : (640 * 1024));
+> 	mirrorSize  = (mirrorLimit > 0x10000) ? (mirrorLimit - 0x10000) : 0;
+> 
+> 	if (mirrorSize > 0) {
+> 		/* MapViewOfFileEx at a specific address requires that address to
+> 		 * be MEM_FREE -- there is no partial-release/remap-in-place
+> 		 * primitive for a still-reserved range, so the loader's
+> 		 * reservation has to be released first. This is safe: it's early,
+> 		 * single-threaded NTVDM startup, well before anything else in the
+> 		 * process could race for the address. */
+> 		if (VirtualFree((LPVOID)0x10000, 0, MEM_RELEASE)) {
+> 			if (MapViewOfFileEx(hSection, FILE_MAP_ALL_ACCESS,
+> 			                     0, 0x10000, mirrorSize,
+> 			                     (LPVOID)0x10000) != NULL)
+> 			{
+> 				VddConventionalMirrorActive = TRUE;
+> 			}
+> 			else
+> 			{
+> 				/* Not fatal -- base (Start_of_M_area) is still a perfectly
+> 				 * good buffer; we just lose the native-speed mirror and
+> 				 * nt_vddcap.c keeps trapping conventional memory too,
+> 				 * exactly as it already does for HMA/A20-wrap. */
+> 				char szdbg[160];
+> 				wsprintfA(szdbg,
+> 				          "NTVDM: conventional-memory mirror map failed (gle=%u), VDD low-memory access stays trapped",
+> 				          (unsigned)GetLastError());
+> 				OutputDebugStringA(szdbg);
+> 			}
+> 		}
+> 	}
+> 
+> 	/* hSection is intentionally not closed: both views must stay valid
+> 	 * for the life of the process. Windows releases the section when the
+> 	 * process terminates. */
+> 	return base;
+> }
+346a473,495
+>         /* vddmem0 got the real thing: guest linear 0 really is host VA 0,
+>          * so raw VDD pointer arithmetic already works natively.  Tell
+>          * nt_vddcap.c to stay dormant -- see vdd_capture_init(). */
+>         VddZeroPageActive = TRUE;
+>     }
+> #ifndef HAXM
+>     else if ((ret = x86_sas_init_mirror(MaxIntelMemorySize)))
+>     {
+>         /* The low 64K itself is unavailable (x86_sas_init failed, the
+>          * normal case on Windows 8+), but conventional memory above it is
+>          * now natively mapped at matching raw addresses -- see
+>          * x86_sas_init_mirror() above.  intelMem is a real, ordinary,
+>          * non-zero buffer here (unlike the VddZeroPageActive case, this
+>          * was never mapped at address 0/1, so no masking needed), and the
+>          * section backing it is already fully committed -- no separate
+>          * MEM_COMMIT step. VddZeroPageActive stays FALSE: nt_vddcap.c
+>          * still needs to trap the low 64K and HMA/A20-wrap, just not
+>          * conventional memory (it already knows to skip that range when
+>          * VddConventionalMirrorActive is set -- see vdd_capture_init()). */
+>         initialCommitSize = (ONE_MEG + A20_WRAP_SIZE + PAGE_MASK) &
+>                             (IU32) ~PAGE_MASK;
+>         sas_connect_memory(0, initialCommitSize - 1, SAS_RAM);
+>         intelMem = ret;
+347a497
+> #endif	/* !HAXM */
+--- NT4\private\mvdm\softpc.new\host\src\sources.inc
++++ nt\private\mvdm\softpc.new\host\src\sources.inc
+87a88
+>     ..\nt_vddcap.c     \
+--- NT4\private\mvdm\softpc.new\host\src\x86_emm.c
++++ nt\private\mvdm\softpc.new\host\src\x86_emm.c
+590a591,620
+> FUNCTION        : host_lim_guard_page
+> 
+> PURPOSE         : no-op stub for the MONITOR (native V86) build.
+> 
+> DESCRIPTION     : nt_emm.c's host_lim_guard_page exists to catch a VDD's
+>                 raw pointer access to a LIM page while it happens to be
+>                 multi-mapped, on builds where the "guest linear == host VA"
+>                 assumption (nt_vddcap.c's whole reason for existing) can go
+>                 wrong.  MONITOR genuinely runs guest code natively in V86
+>                 mode, so that assumption is simply true by construction --
+>                 this file's own host_map_page/host_unmap_page already
+>                 handle multi-mapping correctly via real NtMapViewOfSection
+>                 aliasing (see the file header), with no software patching
+>                 needed at all.  connect_MM_LIM_page/disconnect_MM_LIM_page
+>                 (emm_mngr.c), the only callers, don't even compile under
+>                 MONITOR, so this is never actually invoked -- it exists
+>                 purely so the symbol resolves if that ever changes.
+> 
+> =========================================================================
+> */
+> 
+> VOID host_lim_guard_page(USHORT segment, int multi_mapped)
+> {
+> 	(void)segment;
+> 	(void)multi_mapped;
+> }
+> 
+> /*
+> ===========================================================================
+> 
+--- NT4\private\mvdm\softpc.new\obj.vdm\ntvdm.src
++++ nt\private\mvdm\softpc.new\obj.vdm\ntvdm.src
+298a299
+> 	video_copy              DATA
+--- NT4\private\mvdm\v86\haxm\x86\sas.c
++++ nt\private\mvdm\v86\haxm\x86\sas.c
+128a129,131
+> extern void vdd_capture_init(void); /* nt_vddcap.c: raw-VDD-pointer fault-and-emulate fallback
+>                                       * for when vddmem0 (CCPU-only, and Win7-only in practice)
+>                                       * isn't in play -- always the case for HAXM. */
+1182a1186,1189
+> 
+> 	/* vddmem0's zero-page trick is CCPU-only and never attempted here, so
+> 	 * VddZeroPageActive is always FALSE for HAXM -- this always arms. */
+> 	vdd_capture_init();
+--- NT4\private\mvdm\v86\hyperv\x86\sas.c
++++ nt\private\mvdm\v86\hyperv\x86\sas.c
+102a103,105
+> extern void vdd_capture_init(void); /* nt_vddcap.c: raw-VDD-pointer fault-and-emulate fallback
+>                                       * for when vddmem0 (CCPU-only, and Win7-only in practice)
+>                                       * isn't in play -- always the case for WHP. */
+1045a1049,1052
+> 
+> 	/* vddmem0's zero-page trick is CCPU-only and never attempted here, so
+> 	 * VddZeroPageActive is always FALSE for WHP -- this always arms. */
+> 	vdd_capture_init();

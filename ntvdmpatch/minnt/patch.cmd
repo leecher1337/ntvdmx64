@@ -26,7 +26,7 @@ if not exist %minntfix%\minnt\public\internal\base\inc\splapip.h (
 
 if exist ..\vdmredir\minntfix\minnt\public\internal\net\inc\icanon.h (
   pushd ..\vdmredir
-  call patch.cmd batch
+  call patch.cmd batch || (popd & exit /b 1)
   popd
 )
 
@@ -78,20 +78,20 @@ pushd %BASEPATH%\..\
 if exist %PATCHROOT%\patches\minnt\wow16.patch.oldsrc ren %PATCHROOT%\patches\minnt\wow16.patch.oldsrc wow16.patch 
 if not exist %BASEPATH%\mvdm\wow16\makefile.inc goto noxpsrc
 echo Patching WinXP/2k3 WOW16
-%PATCHROOT%\util\patch -N -p0 -i %~dp0\wow16-xp.patch 
+call %PATCHROOT%\util\applypatch.cmd -N -p0 -i %~dp0\wow16-xp.patch || exit /b 1 
 ren %PATCHROOT%\patches\minnt\wow16.patch wow16.patch.oldsrc
 
 :noxpsrc
 echo Updating SDK Headers
-%PATCHROOT%\util\patch -N -p0 -i %~dp0\sdk.patch
+call %PATCHROOT%\util\applypatch.cmd -N -p0 -i %~dp0\sdk.patch || exit /b 1
 
 echo Patching broken utilities
-%PATCHROOT%\util\patch -N -p0 -i %~dp0\tools.patch
+call %PATCHROOT%\util\applypatch.cmd -N -p0 -i %~dp0\tools.patch || exit /b 1
 
 cd ..
 find "qgrep" NTOSBE-master\src\sdktools\dirs >nul
 if not errorlevel 1 goto bepatched
-%PATCHROOT%\util\patch -N -p0 -i %~dp0\be.patch
+call %PATCHROOT%\util\applypatch.cmd -N -p0 -i %~dp0\be.patch || exit /b 1
 rem Also ensure .mc file has CRLF line endings
 %PATCHROOT%\util\sed -i "s/\r$/\n$/" NTOSBE-master\src\sdktools\rcdll\rcmsgs.mc
 rem Work around broken rc16

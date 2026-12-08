@@ -1,0 +1,567 @@
+--- NT4\private\mvdm\dpmi\486\dxint31.asm
++++ nt\private\mvdm\dpmi\486\dxint31.asm
+274c274,275
+<         dw      0800h,  offset i31_fail         ;physical addr mapping
+---
+>         dw      0800h,  offset i31_PhysMap      ;physical addr mapping
+>         dw      0801h,  offset i31_Success      ;free physical mapping
+2170a2172,2239
+> 
+> 
+> ; -------------------------------------------------------
+> ;  Service 08/00 -- Physical Address Mapping
+> ;
+> ;       In:     bx:cx - physical address of memory
+> ;               si:di - size of region in bytes
+> ;       Out:    successful, carry clear &
+> ;                       bx:cx = linear address that maps the region
+> ;               failed, carry set
+> ;
+> ;  Our DPMI clients run with PAGING OFF -- the 486 DOSX only ever toggles
+> ;  CR0.PE for real-mode transitions and never sets CR0.PG (see dxutil.asm)
+> ;  -- so a client's linear address IS the guest-physical address and the
+> ;  mapping is the identity.  There is nothing to program; we just have to
+> ;  hand the address back instead of failing the call, which is what used to
+> ;  happen (this entry pointed at i31_fail) and which is why a VBE 2.0 client
+> ;  could never reach the linear frame buffer.
+> ;
+> ;  The guards below are deliberately conservative, because before this
+> ;  change the service ALWAYS failed and clients have fallback paths that
+> ;  depend on that:
+> ;       - a zero-length request is refused;
+> ;       - anything in the first megabyte is refused, since a client reaches
+> ;         conventional memory and the VGA aperture through selectors, not
+> ;         through this service;
+> ;       - a request that would carry past the top of the 32-bit address
+> ;         space is refused.
+> ;
+> ;  What we do NOT do here is prove the range is backed by memory: DOSX has
+> ;  no view of the host's allocation map.  In practice the only physical
+> ;  address we ever publish is the VBE linear frame buffer (PhysBasePtr,
+> ;  vesa_video.c), which config.c has already committed.  If this service
+> ;  ever needs to gate on real backing, the way to do it is a new BOP_DPMI
+> ;  subfunction so the C side can test the address against VesaLfbBase and
+> ;  VesaLfbSize -- see DpmiDispatchTable in dpmi32/dpmi32.c.
+> 
+>         assume  ds:DGROUP,es:DGROUP
+>         public  i31_PhysMap
+> 
+> i31_PhysMap     proc    near
+> 
+>         mov     bx,[bp].pmUserBX        ;bx:cx = physical address
+>         mov     cx,[bp].pmUserCX
+>         mov     si,[bp].pmUserSI        ;si:di = size in bytes
+>         mov     di,[bp].pmUserDI
+> 
+>         mov     ax,si                   ;refuse a zero-length region
+>         or      ax,di
+>         jz      i31_pm_fail
+> 
+>         cmp     bx,10h                  ;refuse anything below 1Mb
+>         jb      i31_pm_fail
+> 
+>         mov     ax,cx                   ;refuse a region that wraps past 4Gb
+>         add     ax,di                   ;  (mov does not disturb the carry)
+>         mov     ax,bx
+>         adc     ax,si
+>         jc      i31_pm_fail
+> 
+>         mov     [bp].intUserBX,bx       ;linear address == physical address
+>         mov     [bp].intUserCX,cx
+>         jmp     i31_Done
+> 
+> i31_pm_fail:
+>         jmp     i31_fail_CY
+> 
+> i31_PhysMap     endp
+--- NT4\private\mvdm\softpc.new\base\bios\bios.c
++++ nt\private\mvdm\softpc.new\base\bios\bios.c
+43a44,46
+> #ifdef V7VGA
+> #include "vesa.h"		/* Vesa_pm_bop: BOP C1 */
+> #endif
+564a568,570
+> #ifdef V7VGA
+> 			Vesa_pm_bop,	/* BOP C1 */ /* VBE2 protected-mode interface */
+> #else
+565a572
+> #endif /* V7VGA */
+--- NT4\private\mvdm\softpc.new\base\inc\config.h
++++ nt\private\mvdm\softpc.new\base\inc\config.h
+416a417,471
+> /*
+>  * VBE 2.0 linear frame buffer.
+>  *
+>  * config.c grows the sas_init() reservation by VesaLfbSize so that the host
+>  * backing exists, and VesaLfbReserve() then claims that much back out of the
+>  * arena with VdmAllocateVirtualMemory() -- the same allocator XMS, EMS and
+>  * DPMI use (see nt_emm.c and dpmi32/dpmimemr.c).  The LFB is therefore an
+>  * ordinary allocated chunk in nt_mem.c's header table, so nothing else can
+>  * ever be handed those pages, and the allocator itself does the
+>  * sas_connect_memory() that makes them visible to the guest.
+>  *
+>  * VesaLfbReserve() MUST run after XMSInit(), never before.  The allocator is
+>  * first fit from the bottom of the arena, and XMSInit() requires its own
+>  * chunk to start at exactly 1Mb+64K -- the base of extended memory in the
+>  * XMS spec, see the hard equality test in xms.486/xms.c -- or it fails and
+>  * takes the VDM down with "NTVDM:XMSInit fails".  Claiming the LFB first is
+>  * what used to break startup.  EMS and DPMI take whatever address they are
+>  * given, so once XMS is up the order no longer matters.
+>  *
+>  * Because the arena grew, sas_memory_size() now covers BACKING, not RAM, and
+>  * must not be reported to the guest as extended memory.  Use sas_ram_size()
+>  * wherever a size reaches the guest (CMOS, BIOS memory count) -- see
+>  * cmosnt.c / reset.c.
+>  *
+>  * VesaLfbBase stays 0 when nothing could be reserved, which makes every LFB
+>  * test in vesa_video.c fail closed.  VesaLfbSize keeps its reserved value
+>  * either way, so sas_ram_size() cannot change under the guest after the CMOS
+>  * has already been read.
+>  */
+> #define VESA_LFB_RESERVE  (2UL * 1024UL * 1024UL)   /* enough for 1024x768x8 + headroom */
+> 
+> extern IU32 VesaLfbBase;      /* gpa of the LFB aperture, 0 = none reserved */
+> extern IU32 VesaLfbSize;      /* bytes reserved for the LFB, 0 = none       */
+> extern void VesaLfbReserve IPT0();
+> 
+> /*
+>  * Set NTVDM_VESA_LFB=0 in the environment to put the whole VBE 2.0
+>  * linear-frame-buffer feature back to sleep without rebuilding: the arena
+>  * is not grown, nothing is reserved, no mode advertises an LFB, and a
+>  * set-mode with BX bit 14 is answered the old lenient way (bit stripped,
+>  * banked mode programmed, success reported) instead of being refused.
+>  * Intended for A/B testing against a pre-LFB build.
+>  */
+> extern int VesaLfbEnabled;
+> 
+> /*
+>  * OutputDebugString tracer for the LFB path.  Deliberately NOT #ifndef PROD:
+>  * the free build defines PROD, so printf diagnostics and always_trace*
+>  * disappear and an LFB that failed to reserve becomes completely silent.
+>  * Visible in DebugView; a no-op cost at mode-set frequency.
+>  */
+> extern void VesaLfbTrace IPT3(char *, what, IU32, a, IU32, b);
+> 
+> #define sas_ram_size()    (sas_memory_size() - VesaLfbSize)
+> 
+--- NT4\private\mvdm\softpc.new\base\inc\video.h
++++ nt\private\mvdm\softpc.new\base\inc\video.h
+319c319,323
+< #define is_v7vga_mode(nm)	((nm >= 0x40 && nm <= 0x45) || (nm >= 0x60 && nm <= 0x69))
+---
+> /* nm MUST be parenthesised: callers pass expressions such as
+>  * (getBL() & 0x7F), and >= binds tighter than &, so an unparenthesised
+>  * nm silently evaluated to getBL() & (0x7F >= 0x40) and the test was
+>  * always FALSE. */
+> #define is_v7vga_mode(nm)	(((nm) >= 0x40 && (nm) <= 0x45) || ((nm) >= 0x60 && (nm) <= 0x69))
+--- NT4\private\mvdm\softpc.new\base\system\cmos.c
++++ nt\private\mvdm\softpc.new\base\system\cmos.c
+949c949
+< 			((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 10) & 0xff;
+---
+> 			((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10) & 0xff;
+951c951
+< 			((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 18) & 0xff;
+---
+> 			((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18) & 0xff;
+1054c1054
+< 	     ((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 10) & 0xff) ||
+---
+> 	     ((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10) & 0xff) ||
+1056c1056
+< 	     ((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 18) & 0xff))
+---
+> 	     ((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18) & 0xff))
+1089,1090c1089,1090
+< 	cmos[CMOS_U_M_S_LO] = ((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 10) & 0xff;
+< 	cmos[CMOS_U_M_S_HI] = ((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 18) & 0xff;
+---
+> 	cmos[CMOS_U_M_S_LO] = ((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10) & 0xff;
+> 	cmos[CMOS_U_M_S_HI] = ((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18) & 0xff;
+--- NT4\private\mvdm\softpc.new\base\system\cmosnt.c
++++ nt\private\mvdm\softpc.new\base\system\cmosnt.c
+957,958c957,958
+<                 cmos[CMOS_E_M_S_LO] = (half_word)((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 10);
+<                 cmos[CMOS_E_M_S_HI] = (half_word)((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 18);
+---
+>                 cmos[CMOS_E_M_S_LO] = (half_word)((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10);
+>                 cmos[CMOS_E_M_S_HI] = (half_word)((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18);
+1141c1141
+< 	     (((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 10) & 0xff)) ||
+---
+> 	     (((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10) & 0xff)) ||
+1143c1143
+< 	     (((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 18) & 0xff)))
+---
+> 	     (((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18) & 0xff)))
+1172,1173c1172,1173
+<         cmos[CMOS_U_M_S_LO] = (half_word)((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 10);
+<         cmos[CMOS_U_M_S_HI] = (half_word)((sys_addr) (sas_memory_size() - PC_MEM_SIZE) >> 18);
+---
+>         cmos[CMOS_U_M_S_LO] = (half_word)((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10);
+>         cmos[CMOS_U_M_S_HI] = (half_word)((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18);
+--- NT4\private\mvdm\softpc.new\base\video\gfx_updt.c
++++ nt\private\mvdm\softpc.new\base\video\gfx_updt.c
+90a91,93
+> #ifdef V7VGA
+> #include "vesa.h"
+> #endif /* V7VGA */
+3816a3820,3836
+> #ifdef V7VGA
+>         /*
+>          * set_framebuffer_vesa_mode() already installed vesa_update(), the
+>          * way the original does.  Keep it: a framebuffer mode has no CRTC
+>          * wrap and no split to honour, so the classifier's choice between
+>          * the plain, wrap and split plane-store routines is meaningless
+>          * here, and an EGA_HI_WR / EGA_HI_SP classification would otherwise
+>          * replace vesa_update() with ega_wrap_graph_update() and the frame
+>          * would never be painted at all.  This port needs the guard because
+>          * a VESA mode set deliberately also flags a mode change, so the host
+>          * window gets resized -- which brings us back through here.
+>          */
+>         if (vesa_painting_enabled)
+>         {
+>                 update_routine = vesa_update;
+>         }
+> #endif /* V7VGA */
+--- NT4\private\mvdm\softpc.new\base\video\v7_video.c
++++ nt\private\mvdm\softpc.new\base\video\v7_video.c
+298c298,305
+< 	if (is_bad_vid_mode(getBL()) && !is_v7vga_mode(getBL()))
+---
+> 	/*
+> 	 * Mask the "do not clear display memory" flag (bit 7) before the
+> 	 * mode test, exactly as the line below already does for the mode
+> 	 * itself.  is_bad_vid_mode() masks internally but is_v7vga_mode()
+> 	 * does not, so BL=0xE6 ("set V7 mode 0x66, keep memory") used to
+> 	 * fail the V7 test and bail out of the mode set entirely.
+> 	 */
+> 	if (is_bad_vid_mode(getBL()) && !is_v7vga_mode(getBL() & 0x7F))
+--- NT4\private\mvdm\softpc.new\base\video\vga_prts.c
++++ nt\private\mvdm\softpc.new\base\video\vga_prts.c
+370a371,374
+> #ifdef V7VGA
+> #include	"vesa.h"
+> #endif /* V7VGA */
+> 
+1667a1672,1702
+> #ifdef V7VGA
+> 					/*
+> 					 * Any write here abandons a VBE 2.0 framebuffer mode.
+> 					 * This is where the original hooks it, and it is a
+> 					 * better place than the INT 10h mode-set entry: it also
+> 					 * catches a guest that reprogrammes the CRTC directly,
+> 					 * and it still catches every INT 10h mode set because
+> 					 * low_set_mode() writes this register itself.  Safe only
+> 					 * because vesa_set_mode() arms the framebuffer AFTER the
+> 					 * register programming, so a VESA mode set cannot tear
+> 					 * itself down.
+> 					 *
+> 					 * The original follows vesa_notify_mode_change() with two
+> 					 * "act on the next write even if the value is unchanged"
+> 					 * flags, for the graphics controller miscellaneous
+> 					 * register (memory map / set_vga_window) and for CRTC 9
+> 					 * (maximum scan line).  They exist because it enters a
+> 					 * framebuffer mode without running a full VGA mode set,
+> 					 * so those caches go stale; this port does run the whole
+> 					 * V7 mode set, so they cannot.  What it does need instead
+> 					 * is a mode change, to put the display back on a
+> 					 * plane-store update routine -- without it a lone CRTC
+> 					 * 11h write would stop vesa_update() painting and nothing
+> 					 * would replace it.
+> 					 */
+> 					if (vesa_painting_enabled)
+> 					{
+> 						vesa_notify_mode_change();
+> 						flag_mode_change_required();
+> 					}
+> #endif /* V7VGA */
+--- NT4\private\mvdm\softpc.new\host\src\config.c
++++ nt\private\mvdm\softpc.new\host\src\config.c
+45a46
+> #include "nt_mem.h"
+139a141,149
+> 
+> /* VBE 2.0 linear frame buffer -- see the comment on VESA_LFB_RESERVE in
+>  * config.h.  Both stay 0 when no LFB could be reserved, which makes
+>  * vesa_init() mark every mode unbackable and sas_ram_size() ==
+>  * sas_memory_size(). */
+> GLOBAL IU32 VesaLfbBase = 0;
+> GLOBAL IU32 VesaLfbSize = 0;
+> GLOBAL int  VesaLfbEnabled = 1;  /* NTVDM_VESA_LFB=0 turns the LFB off */
+> 
+600c610,627
+<         sas_init(vdmMemorySize*ONEKB);
+---
+>         /*
+>          * Grow the VDM arena by the VBE linear-frame-buffer reservation.
+>          * VesaLfbReserve() claims it back out of the arena later, once
+>          * XMS has taken its own chunk -- see the comment on
+>          * VESA_LFB_RESERVE in config.h for why the order matters.
+>          * Growing the arena first means the guest does not lose any of
+>          * the memory the user asked for in the PIF.
+>          */
+>         {
+>             char *env = getenv("NTVDM_VESA_LFB");
+> 
+>             if (env && *env == '0')
+>                 VesaLfbEnabled = 0;
+>         }
+> 
+>         VesaLfbSize = VesaLfbEnabled ? VESA_LFB_RESERVE : 0;
+> 
+>         sas_init(vdmMemorySize*ONEKB + VesaLfbSize);
+699a727,770
+> }
+> 
+> GLOBAL void VesaLfbTrace IFN3(char *, what, IU32, a, IU32, b)
+> {
+>     char szdbg[160];
+> 
+>     sprintf(szdbg, "NTVDM: VESA LFB %s (%08lX, %08lX)\n",
+>             what, (unsigned long)a, (unsigned long)b);
+>     OutputDebugStringA(szdbg);
+> }
+> 
+> /*(
+> ============================== VesaLfbReserve ==================================
+> PURPOSE:
+>         Claims the VBE 2.0 linear frame buffer out of the VDM arena that
+>         config() grew for it.  MUST be called after XMSInit() -- see the
+>         comment on VESA_LFB_RESERVE in config.h for why.  On failure
+>         VesaLfbBase stays 0, and vesa_init() -- which scs_init() runs
+>         straight afterwards -- then marks every mode unbackable, so every
+>         linear-frame-buffer request is refused.
+> ================================================================================
+> )*/
+> GLOBAL void VesaLfbReserve IFN0()
+> {
+>     ULONG lfb = 0;
+> 
+>     if (!VesaLfbSize || VesaLfbBase)
+>         return;                 /* nothing reserved, or already claimed */
+> 
+>     /*
+>      * VdmAllocateVirtualMemory() commits the pages and issues the
+>      * sas_connect_memory() itself, exactly as it does for the XMS, EMS and
+>      * DPMI pools, so there is nothing further to do here.
+>      */
+>     if (VdmAllocateVirtualMemory(&lfb, VesaLfbSize, TRUE) == STATUS_SUCCESS)
+>     {
+>         VesaLfbBase = (IU32)lfb;
+>         VesaLfbTrace("reserved", VesaLfbBase, VesaLfbSize);
+>     }
+>     else
+>     {
+>         VesaLfbTrace("reserve FAILED", 0, VesaLfbSize);
+>         VesaLfbBase = 0;
+>     }
+--- NT4\private\mvdm\softpc.new\host\src\nt_graph.c
++++ nt\private\mvdm\softpc.new\host\src\nt_graph.c
+50a51,53
+> #ifdef V7VGA
+> #include "vesa.h"
+> #endif /* V7VGA */
+1024a1028,1069
+> /*
+>  * Is a VBE 2.0 linear-frame-buffer mode on the screen right now?
+>  *
+>  * For the HAXM and Hyper-V back ends, which must know but are compiled
+>  * WITHOUT V7VGA (see v86/haxm/sources.inc) and so cannot see
+>  * vesa_painting_enabled -- or even link against it in an ARCX86 build.
+>  */
+> GLOBAL int host_lfb_active IFN0()
+> {
+> #ifdef V7VGA
+>     return vesa_painting_enabled ? 1 : 0;
+> #else
+>     return 0;
+> #endif /* V7VGA */
+> }
+> 
+> /*
+>  * TRUE at most once every ~15ms.
+>  *
+>  * vesa_update() (vesa_video.c) has no per-page dirty information to test on
+>  * this port -- the guest writes the linear frame buffer as plain RAM, so
+>  * nothing marks it -- and so every due frame repaints the whole visible
+>  * frame, at about 1ms a time.  The back ends reach it from
+>  * haxm_sync_vram()'s host_graphics_tick() on every VM exit (tens of
+>  * thousands a second), which nt_graphics_tick() only divides by
+>  * TICKS_PER_FLUSH, so without a limit of its own it would repaint and call
+>  * InvalidateConsoleDIBits far faster than the display can show and the host
+>  * would stop responding.  The frame buffer is always current, so dropping a
+>  * call loses nothing.
+>  */
+> int host_lfb_frame_due(void)
+> {
+>     static DWORD last = 0;
+>     DWORD now = GetTickCount();
+> 
+>     if ((DWORD)(now - last) < 15)
+>         return 0;
+> 
+>     last = now;
+>     return 1;
+> }
+> 
+1654c1699,1709
+<                 if (get_seq_chain4_mode() && get_chain4_mode())
+---
+>                 /*
+>                  * A VBE 2.0 linear frame buffer is flat 8bpp packed, so
+>                  * the chain-4 register state says nothing about how to
+>                  * read it -- and only the v7vga paint routines know how
+>                  * to take their bytes from the LFB (see v7vga_source() in
+>                  * nt_vga.c).  Any other 256-colour routine would read the
+>                  * CVIDC plane store, which nothing writes while the guest
+>                  * is writing the LFB, giving a permanently black screen.
+>                  */
+>                 if (vesa_painting_enabled ||
+>                     (get_seq_chain4_mode() && get_chain4_mode()))
+--- NT4\private\mvdm\softpc.new\host\src\nt_msscs.c
++++ nt\private\mvdm\softpc.new\host\src\nt_msscs.c
+33a34,36
+> #ifdef V7VGA
+> #include "vesa.h"
+> #endif /* V7VGA */
+79a83,101
+> 
+>     /*
+>      * Now that XMS holds the chunk at the 1Mb+64K address it insists on,
+>      * it is safe to take the VBE linear frame buffer out of the arena.
+>      * Doing it any earlier makes XMSInit() above fail -- see the comment
+>      * on VESA_LFB_RESERVE in config.h.
+>      */
+>     VesaLfbReserve ();
+> 
+> #ifdef V7VGA
+>     /*
+>      * ...and now the VESA mode table can be validated against it.  The
+>      * original runs vesa_init() straight after video_init(); here it has to
+>      * follow the reservation, because what it works out per mode -- whether
+>      * the mode can be linear-frame-buffer-backed, and if so its PhysBasePtr
+>      * and NumberOfImagePages -- is exactly what the reservation decides.
+>      */
+>     vesa_init ();
+> #endif /* V7VGA */
+--- NT4\private\mvdm\softpc.new\host\src\nt_vga.c
++++ nt\private\mvdm\softpc.new\host\src\nt_vga.c
+35a36,39
+> #ifdef V7VGA
+> #include "vesa.h"
+> #endif /* V7VGA */
+> 
+1320a1325,1350
+> /*
+>  * Source of the displayed bytes for the V7 256-colour paint routines.
+>  *
+>  * Normally that is the CVIDC plane store, walked with the CRTC offset
+>  * register as the stride.  In a VBE 2.0 linear-frame-buffer mode it is the
+>  * guest's own flat 8bpp buffer instead, with the mode's BytesPerScanLine as
+>  * the stride -- the CRTC offset register does not describe the LFB.  Both
+>  * sources are byte-per-pixel, so only the base and the stride differ and
+>  * the three paint routines below are otherwise unchanged.
+>  */
+> static unsigned char *v7vga_source(int offset, int *stride)
+> {
+>     if (vesa_painting_enabled)
+>     {
+>         unsigned char *lfb = (unsigned char *)vesa_framebuffer_ptr();
+> 
+>         if (lfb != NULL)
+>         {
+>             *stride = (int)vesa_size_of_scanline;
+>             return lfb + offset;
+>         }
+>     }
+>     *stride = get_offset_per_line();
+>     return &EGA_plane0123[offset];
+> }
+> 
+1330a1361
+>     int source_bpl;
+1364c1395,1397
+<     ref_data_ptr = &EGA_plane0123[offset];
+---
+> 
+>     ref_data_ptr = v7vga_source(offset, &source_bpl);
+> 
+1381c1414
+<         ref_data_ptr += get_offset_per_line();
+---
+>         ref_data_ptr += source_bpl;
+1416a1450
+>     int source_bpl;
+1451,1452c1485,1486
+<     ref_data_ptr = (unsigned char *) &EGA_plane0123[offset] +
+<                    (height - 1) * get_offset_per_line();
+---
+>     ref_data_ptr = v7vga_source(offset, &source_bpl) +
+>                    (height - 1) * source_bpl;
+1502c1536
+<         ref_data_ptr += get_offset_per_line();
+---
+>         ref_data_ptr += source_bpl;
+1546a1581
+>     int source_bpl;
+1580c1615
+<     ref_data_ptr = &EGA_plane0123[offset];
+---
+>     ref_data_ptr = v7vga_source(offset, &source_bpl);
+1601c1636
+<         ref_data_ptr += get_offset_per_line();
+---
+>         ref_data_ptr += source_bpl;
+--- NT4\private\mvdm\v86\haxm\x86\sas.c
++++ nt\private\mvdm\v86\haxm\x86\sas.c
+71a72
+> extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
+799a801,822
+> 		if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS)
+> 		{
+> 			s_vram_last_blit = now;
+> 			SP_BLIT();
+> 		}
+> 		return;
+> 	}
+> 
+> 	/* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
+> 	 * this aperture: the guest writes its pixels to plain RAM with no VM exit,
+> 	 * so the shadow scan below cannot see them and any_changed would stay
+> 	 * FALSE for the whole mode.  The display was then left to the ~31 Hz host
+> 	 * timer divided by TICKS_PER_FLUSH -- 10 fps, measured on both HAXM and
+> 	 * WHP (vesa-test-logs).  Scanning the aperture on every VM exit to learn
+> 	 * nothing is pure cost on top.  So tick the display on the usual interval
+> 	 * and get out; host_lfb_frame_due() in vesa_update() is the real rate
+> 	 * limit.  Mirrors the trapped-aperture path above.
+> 	 */
+> 	if (host_lfb_active())
+> 	{
+> 		DWORD now = GetTickCount();
+> 
+--- NT4\private\mvdm\v86\hyperv\x86\sas.c
++++ nt\private\mvdm\v86\hyperv\x86\sas.c
+46a47
+> extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
+577a579,598
+>         if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS) {
+>             s_vram_last_blit = now;
+>             host_graphics_tick();
+>         }
+>         return;
+>     }
+> 
+>     /* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
+>      * this aperture: the guest writes its pixels to plain RAM with no VM exit,
+>      * so the shadow scan below cannot see them and any_changed would stay
+>      * FALSE for the whole mode.  The display was then left to the ~31 Hz host
+>      * timer divided by TICKS_PER_FLUSH -- 10 fps, measured on both HAXM and
+>      * WHP (vesa-test-logs).  Scanning the aperture on every VM exit to learn
+>      * nothing is pure cost on top.  So tick the display on the usual interval
+>      * and get out; host_lfb_frame_due() in vesa_update() is the real rate
+>      * limit.  Mirrors the trapped-aperture path above.
+>      */
+>     if (host_lfb_active()) {
+>         DWORD now = GetTickCount();
+> 

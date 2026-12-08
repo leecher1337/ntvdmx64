@@ -478,11 +478,6 @@ working with NTVDMx64
 Use the HASPNT64 driver: https://github.com/leecher1337/haspnt64
 
 
-Why doesn't QUAKE work?
----------------------------------------------------------------------------
-See: http://www.delorie.com/djgpp/v2faq/faq18_6.html
-
-
 Are there any documents that describe the inner workings of the NTVDM 
 subsystem?
 ---------------------------------------------------------------------------

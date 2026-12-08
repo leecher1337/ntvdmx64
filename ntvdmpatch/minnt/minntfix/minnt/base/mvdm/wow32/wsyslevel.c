@@ -257,14 +257,112 @@ VOID WINAPI _LeaveWin16Lock(void)
 }
 
 /************************************************************************
+ *           W32ReleaseThunkLock / W32RestoreThunkLock
+ *
+ *  Backing for RELEASE_THUNKLOCK/RESTORE_THUNKLOCK (wow32.h) - read the
+ *  comment there first, it explains cases (A) and (B) and why this is not
+ *  a plain _LeaveWin16Lock()/_EnterWin16Lock() pair.
+ *
+ *  Exactly ONE recursion level is given up, and the restore puts back
+ *  exactly what the release took.  When the lock turns out not to be held,
+ *  ptd->cThunkLockReleased decides what to do: non-zero means an outer
+ *  frame on this thread released it on purpose and we must keep our hands
+ *  off (A); zero means this thread is running 16-bit code without ever
+ *  having taken the lock, and we have to acquire it (B).
+ *
+ *  _ConfirmSysLevel, not ptd->sys_count, is the predicate: the two can
+ *  legitimately disagree (see _LeaveSysLevel's "Invalid state" path) and
+ *  only the critical section's own bookkeeping says whether this thread
+ *  really owns it.
+ */
+DWORD WINAPI W32ReleaseThunkLock(void)
+{
+    PTD ptd = CURRENTPTD();
+#ifdef DEBUG
+    register PVDMFRAME pFrame;
+
+    GETFRAMEPTR(ptd->vpStack, pFrame);
+#endif
+
+    if (_ConfirmSysLevel(&Win16Mutex) > 0)
+    {
+        ptd->cThunkLockReleased++;
+        LOGDEBUG(15,("%04X          W32ReleaseThunkLock: thread %x releasing 1 level, outstanding %d\n",
+              pFrame->wTDB, GetCurrentThreadId(), ptd->cThunkLockReleased ));
+        _LeaveSysLevel(&Win16Mutex);
+        return WOW_THUNKLOCK_RELEASED;
+    }
+
+    if (ptd->cThunkLockReleased)
+    {
+        //
+        // Case (A): an outer release on this thread is in effect.  Nothing to
+        // give up, and the restore must NOT re-enter or it leaks a level.
+        //
+        LOGDEBUG(15,("%04X          W32ReleaseThunkLock: thread %x inside an outer release (%d level(s)), nothing to do\n",
+              pFrame->wTDB, GetCurrentThreadId(), ptd->cThunkLockReleased ));
+        return WOW_THUNKLOCK_NONE;
+    }
+
+    //
+    // Case (B): nobody released it, we simply never had it, yet we are here
+    // from 16-bit code.  Take it on the way back so this thread stops
+    // interpreting 16-bit code unserialised.  One-shot: afterwards the thread
+    // sits at depth 1 and this branch cannot be reached again.
+    //
+    LOGDEBUG(LOG_ALWAYS,("%04X          W32ReleaseThunkLock: thread %x Win16Mutex not held and nothing released - acquiring on restore (16-bit code was running unserialised)\n",
+              pFrame->wTDB, GetCurrentThreadId() ));
+    return WOW_THUNKLOCK_ACQUIRE;
+}
+
+VOID WINAPI W32RestoreThunkLock(DWORD dwThunkLock)
+{
+    PTD ptd = CURRENTPTD();
+#ifdef DEBUG
+    register PVDMFRAME pFrame;
+
+    GETFRAMEPTR(ptd->vpStack, pFrame);
+#endif
+
+    if (dwThunkLock == WOW_THUNKLOCK_NONE)
+    {
+        LOGDEBUG(15,("%04X          W32RestoreThunkLock: thread %x nothing was released, nothing to do\n",
+              pFrame->wTDB, GetCurrentThreadId() ));
+        return;
+    }
+
+    LOGDEBUG(15,("%04X          W32RestoreThunkLock: thread %x %s\n",
+          pFrame->wTDB, GetCurrentThreadId(),
+          dwThunkLock == WOW_THUNKLOCK_ACQUIRE ? "acquiring (bootstrap)" : "restoring 1 level" ));
+
+    _EnterSysLevel(&Win16Mutex);
+
+    if (dwThunkLock == WOW_THUNKLOCK_RELEASED && ptd->cThunkLockReleased)
+        ptd->cThunkLockReleased--;
+}
+
+/************************************************************************
  *           ReleaseThunkLock    (KERNEL32.48)
  */
 VOID WINAPI ReleaseThunkLock(DWORD *mutex_count)
 {
+    PTD ptd = CURRENTPTD();
     DWORD count = _ConfirmSysLevel(&Win16Mutex);
+#ifdef DEBUG
+    register PVDMFRAME pFrame;
+
+    GETFRAMEPTR(ptd->vpStack, pFrame);
+#endif
     *mutex_count = count;
 
-    LOGDEBUG(15,("ReleaseThunkLock %d\n", count));
+    // Count it as a deliberate release window so a thunk reached from inside it
+    // (via a callback out of the Win32 call) recognises case (A) and does not
+    // re-acquire -- see wow32.h's RELEASE_THUNKLOCK comment.
+    ptd->cThunkLockReleased += count;
+
+    LOGDEBUG(15,("%04X          ReleaseThunkLock(%d): thread %x outstanding %d\n",
+          pFrame->wTDB, count, GetCurrentThreadId(), ptd->cThunkLockReleased ));
+
     while (count-- > 0)
         _LeaveSysLevel(&Win16Mutex);
 }
@@ -274,7 +372,24 @@ VOID WINAPI ReleaseThunkLock(DWORD *mutex_count)
  */
 VOID WINAPI RestoreThunkLock(DWORD mutex_count)
 {
-    LOGDEBUG(15,("RestoreThunkLock %d\n", mutex_count));
+    PTD ptd = CURRENTPTD();
+#ifdef DEBUG
+    register PVDMFRAME pFrame;
+
+    GETFRAMEPTR(ptd->vpStack, pFrame);
+#endif
+
+    // Close the release window opened by ReleaseThunkLock.  Clamped rather than
+    // subtracted blindly: the task-exit paths in wkman.c deliberately call
+    // ReleaseThunkLock with no matching restore.
+    if (ptd->cThunkLockReleased >= mutex_count)
+        ptd->cThunkLockReleased -= mutex_count;
+    else
+        ptd->cThunkLockReleased = 0;
+
+    LOGDEBUG(15,("%04X          RestoreThunkLock(%d): thread %x outstanding %d\n",
+          pFrame->wTDB, mutex_count, GetCurrentThreadId(), ptd->cThunkLockReleased ));
+
     while (mutex_count-- > 0)
         _EnterSysLevel(&Win16Mutex);
 }
