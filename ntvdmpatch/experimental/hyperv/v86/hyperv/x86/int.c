@@ -340,12 +340,12 @@ Return Value:
         }
 
 	/* host_swint_hook() in CCPU -> Software INT hooks --> VdmInstallSoftwareIntHandler(DpmiSwIntHandler); in DPMI32
-	 * Dieser handler ersetzt die normale Interrupbehandlung, wenn ausgef�hrt!
-	 * Hierzu gibt es kein �quivalent in MONITOR, in Monitor werden daf�r IRET hooks verwendet �ber
-	 * den Instruction-emulator, u.A. f�r INT, POPF, STI, ... (-> V86DispatchTable)
+	 * Dieser handler ersetzt die normale Interrupbehandlung, wenn ausgefuehrt!
+	 * Hierzu gibt es kein Aequivalent in MONITOR, in Monitor werden dafuer IRET hooks verwendet ueber
+	 * den Instruction-emulator, u.A. fuer INT, POPF, STI, ... (-> V86DispatchTable)
 	 * Hooks werden generell via SetProtectedModeInterrupt BOP (Handler DpmiSetProtectedmodeInterrupt) gesetzt.
-	 * Daf�r wird durch  host_iret_bop_table_addr() in ica_intack ein hook zur�ckgegeben.
-	 * Diese Funktionen simulieren einen INT, statt einen echten auf der CPU auszuf�hren. Eventuell sollten wir
+	 * Dafuer wird durch  host_iret_bop_table_addr() in ica_intack ein hook zurueckgegeben.
+	 * Diese Funktionen simulieren einen INT, statt einen echten auf der CPU auszufuehren. Eventuell sollten wir
 	 * das einfach auch so machen. Problem: Im V86 Modus gibt es auch emulierte Instruktionen (PUSHF), welche
 	 * unsere INT-Dispatcher aufrufen, das haben wir in HAXm so nicht.
 	 *
