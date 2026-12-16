@@ -43,6 +43,3 @@ On installation it tries to add your current user to the Hyper-V group
 so that you are allowed to execute Hyper-V. If it didn't work during setup,
 you can execute the hyperv\Setup-HyperV-User.cmd to add the user.
 
-It is not recommended to install the WOW32 support, as it currently doesn't work
-with WHP build anyway.
-

@@ -1,5 +1,6 @@
 For the impatient ones, who don't want to read:
-ntvdmpatch\doc\autobuild.txt should be the fastest way to get NTVDMx64 compiled.
+[ntvdmpatch\doc\autobuild.txt](ntvdmpatch\doc\autobuild.txt) 
+should be the fastest way to get NTVDMx64 compiled.
 
 What is it?
 ===========
@@ -47,7 +48,10 @@ that specialised in DOS-Emulators for UNIX-Systems. I found out that it also
 existed on MIPS, PPC and ALPHA Builds of Windows NT 4 which obviously don't 
 have a V86 mode available like Intel x86 has. It turned out that Insignia 
 shipped SoftPC with a complete emulated C-CPU which also got used by Microsoft
-for MIPS, PPC and ALPHA-Builds. 
+for MIPS, PPC and ALPHA-Builds (to be more precise, they used the A4CPU 
+which is a three-tier 486 emulator written almost entirely in EDL and
+precompiled to host code via J-code, but the CCPU served as a reference 
+CPU for "pigging", so to validate the A4CPU and is fully functional).
 For V86 mode, Microsoft implemented some facility called "Monitor" which is
 the piece of Software that interacts with the V86 part in the NT Kernel.
 However they assumed that i386 build = built with Monitor, therefore the
@@ -95,13 +99,13 @@ which therefore is a requirement for this all to work.
 Starting with Windows 11, "Secure Boot" cannot be disabled out of the box,
 therefore we use AppCert.DLL approach on Win 11 loader.
 Fortunately, the Windows 11 loader can also be used under Windows 10, so
-it is now possible to also use ntvdmx64 without Secure Boot.
+it is now possible to also use ntvdmx64 without turning off Secure Boot.
 AppInit-DLLs only get injected to GUI processes by the 
 CSRSS, but injection is also required into CLI processes as these are even
 more likely to launch a DOS application. Therefore the AppInit-DLL also has
 to invade the console server and inject into created console applications
 from there (WinEvent hook).
-Of course this mess could be all avaoided if Microsoft would implement all
+Of course this mess could be all avoided if Microsoft would implement all
 the required patches from the AppInit-DLL into their WOW64 and into NTDLL
 (which wouldn't hurt anyway). Further technical details will be provided 
 later.
@@ -113,7 +117,7 @@ it gets searched and called from 32- and 64bit appliations. As NTVDM.EXE
 is a 32bit application, all its support files need to be in SysWow64 
 directory as this is the SYSTEM32 directory seen by 32bit applications.
 
-Futhermore the way how the windows console works changed with Windows 7.
+Futhermore the way how the Windows console works changed with Windows 7.
 In earlier times, this was all managed by the CSRSS, but nowadays it is done
 with the conHost.exe Console host process, which processes the calls to the
 console. The calls are transparent for the caller, so this shouldn't be a
@@ -156,42 +160,59 @@ x64 Windows users a NTVDM again, but I'm not very positive that this
 will happen, they seem to forget about us DOS-users. :-(
 
 There are various "flavours" of NTVDM that can be built:
- * old-src  [!DO NOT USE!]
+
+ * old-src  [!DO NOT USE!]  
    The original NT4 NTVDM. Maybe the easiest version to build, but
    it doesn't have multilanguage and lacks some features like LFN
    This has been the default repository until Feb/2020 where 
    development has been switched to MINNT tree.
    This build method therefore is DEPRECATED in favour of the 
-   MINNT build systemand will not receive any future updates!
+   MINNT build system and will not receive any future updates!
    This build is left unmaintained and unchecked, so don't complain
    if it doesn't build anymore.
    Please note that you need Windows XP for building.
-   Build instructions in: doc\old-src.txt
- * HAXM
-   Instead of using the emulated CCPU, it uses HAXM VT-x hardware 
-   accelleration (CPU needs to support it), so it is significally 
-   faster in textmode.
-   But it will probably never support graphics, as it is technically 
-   impossible to emulate a real VGA card with sufficient performance on VT-x
-   Works with minnt and old-src build.
-   Build instructions in: doc\haxm.txt
- * WHP
-   Instead of using the emulated CCPU, it uses Hyper-V VT-x hardware 
-   accelleration (CPU needs to support it), so it is significally 
-   faster in textmode.
-   But it will probably never support graphics, as it is technically 
-   impossible to emulate a real VGA card with sufficient performance on VT-x
-   Works with minnt build only.
-   Build instructions in: doc\hyperv.txt
- * MINNT
+   Build instructions in: [ntvdmpatch\doc\old-src.txt](doc\old-src.txt)
+ * MINNT  
    This is the most recent NTVDM source code, it supports multiple
    languages, but is probably harder to build.
    It is planned to continue development on this source tree as of
    Feb/2020
-   Build instructions in: doc\minnt.txt
+   Build instructions in: [ntvdmpatch\doc\minnt.txt](doc\minnt.txt)
+   
+And there are various CPUs to chose from that have their own advantages and
+disadvantages:
+
+ * CCPU  
+   That's the default build so to say, it uses an emulated i386 CPU that 
+   shipped with the NTVDM. 
+   Advantage is that it is very compatible and runs on every system and 
+   doesn't suffer from a lot of VM exits like HAXM/WHP which makes it 
+   faster is some graphics areas, but for classic CPU/FPU operations, it is 
+   damn slow. 
+ * HAXM  
+   Instead of using the emulated CCPU, it uses HAXM VT-x hardware 
+   accelleration (CPU needs to support it), so it is significally 
+   faster in textmode.
+   Be aware that you need test signing mode on to install the modified 
+   DOS-compatible HAXM driver that ships with it.
+   Graphics support improved over time, but may be slower than on CCPU as
+   it is impossible to emulate a real VGA card with sufficient performance on 
+   VT-x, just try it out.
+   Works with minnt build only.
+   Details in: [ntvdmpatch\doc\haxm.txt](doc\haxm.txt)
+ * WHP  
+   Instead of using the emulated CCPU, it uses Hyper-V VT-x hardware 
+   accelleration (CPU needs to support it), so it is significally 
+   faster in textmode.
+   Graphics support improved over time, but may be slower than on CCPU as
+   it is impossible to emulate a real VGA card with sufficient performance on 
+   VT-x, just try it out.
+   Works with minnt build only.
+   Build instructions in: [ntvdmpatch\doc\hyperv.txt](doc\hyperv.txt)
+
 
 To make building easier, there is an automated build system available.
-Please refer to doc\autobuild.txt for details.
+Please refer to [ntvdmpatch\doc\autobuild.txt](doc\autobuild.txt) for details.
 
 In case you want a fully compiled build, I recommend Googling for ntvdmx64
 
@@ -207,23 +228,23 @@ Windows Versions <10 and Windows 10 with Secure Boot disabled),
 so if you start a DOS-Application from this process, it should also work.
 
 You must also ensure, that the machine is connected to the Internet during 
-the first run of a DOS-Application, because the loader code needs to fetch
-symbols from the Microsoft Symbol server so that it can call OS internal
-functions in order to properly start NTVDM. When the symbols are once 
+setup and the first run of a DOS-Application, because the loader code needs 
+to fetch symbols from the Microsoft Symbol server so that it can call OS 
+internal functions in order to properly start NTVDM. When the symbols are once
 fetched for the current user, they won't be fetched again, until either
 the Temp-folder is cleared or the OS files are upgraded.
 
 Debugging
 =========
-Name of debugger Master Yoda is.
-Compiling frontend in mvdm\softpc.new\debugger you do.
-Like Gandalf, debugger master Yoda smokes pipe in \\.\pipe\softpc
+Name of debugger Master Yoda is.  
+Compiling frontend in mvdm\softpc.new\debugger you do.  
+Like Gandalf, debugger master Yoda smokes pipe in \\.\pipe\softpc  
 Therefore writing REG_SZ Key named PIPE containing
    \\.\pipe\softpc
-to HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WOW\CpuEnv
+to HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WOW\CpuEnv  
 you need.
-Setting empty REG_SZ named TRACE to CpuEnv you must.
-After running vdmdebug.exe, you will be enlighted by running vdmdebug.
+Setting empty REG_SZ named TRACE to CpuEnv you must.  
+After running vdmdebug.exe, you will be enlighted by running vdmdebug.  
 Do not call Yoda, Yoda will call you.
 
 Tracing DOS applications
@@ -239,8 +260,10 @@ When you first break into YODA, you may want to enable symbolic
 debugging to get at least a hint where in the code you are.
 For that, run:
 
+```
 .sxe cd
 .r
+```
 
 Without .sxe cd, there is not DOS task creation hook and thus no
 symbol lookup possible.
@@ -249,10 +272,12 @@ symbol lookup possible.
 If you want to trace through a DOS application and log it to a file, 
 after entering above commands, you may want to:
 
+```
 tf c:\trace.txt
 t
 luke
 c
+```
 
 Known bugs
 ==========
@@ -261,12 +286,12 @@ dpmi.exe, but most programs should work, I hope.
 
 Tested on
 =========
-Windows Server 2003 x64
-Windows 7 x64
-Windows 8 x64
-Windows Server 2008 x64
-Windows 10 x64
-Windows 11 x64
+* Windows Server 2003 x64
+* Windows 7 x64
+* Windows 8 x64
+* Windows Server 2008 x64
+* Windows 10 x64
+* Windows 11 x64
 
 You are invited to improve this project to bring back DOS to Windows.
 
@@ -325,14 +350,19 @@ I want to run 16bit Windows applications
 ---------------------------------------------------------------------------
 As of 05/2020, NTVDMx64 now generally supports WOW32, so your applications 
 should run.
-However, they currently only work with the CCPU build and we know that the
-CCPU is slow, so I still recommend wineVDM:
+On CCPU build and we know that the CCPU is slow, so I still recommend wineVDM:
 	https://github.com/otya128/winevdm
+
+HAXM/WHP builds may be the ones ta favour now that they also run WOW32 as of 
+10/2026.
+
 The loader tries to detect if winevdm is installed and if so, it gets
 precedence over NTVDMx64. If you restore original registry entries, WOW32
 will be handled by NTVDMx64 again.
 The crucial registry key for the check is:
+```
 HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NtVdm64\0OTVDM
+```
 If it is present, NTVDMx64 won't load its WOW32 implementation.
 Please note, that detection of the key is done upon inital load of ldntvdm.dll
 into the process address space, so if you toggle the 0OTVDM, the process where
@@ -341,11 +371,13 @@ If unsure, you can reboot your machine after installation/uninstallation of
 WineVDM handlers.
 
 To debug wow32, before launching your application:
+```
 set WOWTRACE=C:\log.txt
 set WOWLOGLVL=16
+```
 
 For more detailled information about debugging, please refer to 
-doc\debug-wow.txt
+[doc\debug-wow.txt](ntvdmpatch\doc\debug-wow.txt)
 
 
 Is there a way to enlarge the graphics window?
@@ -359,7 +391,7 @@ This only works in graphics mode!
 Here is how it works:
 The .reg file creates a REG_SZ key named "EyeStrain" under
 HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WOW\CpuEnv
-which contains the string representatino of a hex value of the VK_
+which contains the string representation of a hex value of the VK_
 virtual key code that needs to be checked for in order to switch between
 magnificaton sizes. The .reg file contains "91" as value, as 0x91 is the
 VK_SCROLL.
@@ -460,14 +492,14 @@ create a new REG_DWORD value called TlsDirectErrorDefault
 There you must use a bitmask which error messages you want to suppress
 (OR the values together):
 
-Hex Flag               An application has attempted to....
--------------------------------------------------------------------------
-1        D_A_FLOPPY,   "directly access an incompatible diskette format"
-2        D_A_HARDDISK, "directly access the hard disk"
-4        D_A_DRIVER,   "load a 16-bit Dos device driver"
-8        D_A_ILLBOP,   "perform an unknown internal 'BOP' opcode"
-10       D_A_NOLIM,    "allocate Expanded Memory"
-20       D_A_MOUSEDRVR "use a third party mouse driver"
+Hex Flag           |  An application has attempted to....
+------------------ | -------------------------------------------------
+1    D_A_FLOPPY    | directly access an incompatible diskette format
+2    D_A_HARDDISK  | directly access the hard disk
+4    D_A_DRIVER    | load a 16-bit Dos device driver
+8    D_A_ILLBOP    | perform an unknown internal 'BOP' opcode
+10   D_A_NOLIM     | allocate Expanded Memory
+20   D_A_MOUSEDRVR | use a third party mouse driver
 
 i.e., if you want to suppress the first 2 errors, set it to 3.
 

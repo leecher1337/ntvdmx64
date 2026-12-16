@@ -29,7 +29,7 @@ Limitations
 DPMI suport may work badly, but at least it works for simple applications.
 
 Graphic output currently is a bit weird, depending on the application
-(but some applications work), so it will only work properly with text mode 
+(but most applications work), so it will best work properly with text mode 
 applications.
 These limitations are due to the following problems and if you have a solution
 for them, I'd be interested to see your patches:
@@ -109,9 +109,6 @@ instead.
 To use the modified HAXM driver, you can just use the installer in the 
 release directory, that should install the driver with the name 
 IntelHaxmNtvdm into the system and copy it to the drivers directory.
-
-It is not recommended to install the WOW32 support, as it currently doesn't work
-with HAXM build anyway.
 
 If you do not want to install the driver to your system, you can 
 load it manually by using the HaxmLoader.exe from HAXM project 

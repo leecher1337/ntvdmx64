@@ -310,11 +310,13 @@ if "%SRCDIR%"=="" (
       ren "%%i" "ntvdmx64-master"
     )
     move /y ntvdmx64-master\ntvdmpatch .
-    move /y ntvdmx64-master\readme.txt .
+    if exist ntvdmx64-master\readme.md move /y ntvdmx64-master\readme.md .
+    if exist ntvdmx64-master\readme.txt move /y ntvdmx64-master\readme.txt .
     rmdir /s /q ntvdmx64-master
 ) else (
   xcopy /s /Y %SRCDIR% ntvdmpatch\
   if exist %SRCDIR%\..\readme.txt xcopy /Y %SRCDIR%\..\readme.txt .
+  if exist %SRCDIR%\..\readme.md xcopy /Y %SRCDIR%\..\readme.md .
 )
 exit /b
 
