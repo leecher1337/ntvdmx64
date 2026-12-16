@@ -1882,8 +1882,10 @@ BOOL hyperv_inject_exception(uint32_t vector, BOOL has_errcode, uint32_t errcode
 
 /* ------------------------------------------------------------------------ */
 /*  Partition-level configuration.  The "extended VM exits" bitmask must be
- *  set BEFORE WHvSetupPartition; the exception-exit mask is then applied on
- *  top of it.  All of this happens once, from hypervvm_init().
+ *  set BEFORE WHvSetupPartition, and so must the baseline exception-exit mask:
+ *  Windows 10 1809 / Server 2019 (and older) refuse to change it afterwards,
+ *  MSDN documents that only for 19H2 and later.  Both are done once, from
+ *  hypervvm_init().  Later changes (YODA #DB/#BP) need the newer Windows.
  * ------------------------------------------------------------------------ */
 
 void hyperv_set_exception_bitmap(uint64_t mask)
@@ -1897,10 +1899,10 @@ void hyperv_set_exception_bitmap(uint64_t mask)
                                  WHvPartitionPropertyCodeExceptionExitBitmap,
                                  &prop, sizeof(prop));
     if (FAILED(hr))
-        haxmvm_panic("WHvSetPartitionProperty(ExceptionExitBitmap=0x%llx) "
-                       "failed (0x%08X) -- make sure the 'Windows Hypervisor "
-                       "Platform' optional feature is enabled.",
-                       (unsigned long long)mask, hr);
+        haxmvm_panic("WHvSetPartitionProperty(ExceptionExitBitmap=0x%08lX) "
+                       "failed (0x%08X).", (ULONG)mask, hr);
+        /* No %llx above: the CRT we link against fetches only 4 bytes for
+         * it, so hr would be printed as the (zero) high half of the mask. */
 }
 
 /* YODA bex/vex support for protected-mode faults on the WHP backend.
@@ -1919,7 +1921,7 @@ static int s_pmfault_trap_armed = 0;
 static void hyperv_sync_pmfault_trap(void)
 {
     /* #GP (VECTOR_GP) is now trapped unconditionally in the baseline bitmap
-     * (see cpu_init -- it must route through DpmiFaultHandler for correctness,
+     * (see hypervvm_init -- it must route through DpmiFaultHandler for correctness,
      * not only for debugging), so there is nothing to toggle here.  This flag
      * only gates the extra bex/vex logging in the Exception exit. */
     s_pmfault_trap_armed = (show_exceptions || trap_exceptions) ? 1 : 0;
@@ -2071,6 +2073,39 @@ void hypervvm_init(void)
         haxmvm_panic("WHvSetPartitionProperty(ExtendedVmExits) failed "
                        "(0x%08X)", hr);
 
+    /*
+     * Ask WHP to intercept #UD and #NP -- this is the equivalent of HAXM's
+     * HAX_VCPU_IOCTL_SET_EXCBMP with VECTOR_UD | VECTOR_NP.  The vector
+     * numbers correspond to WHV_EXCEPTION_TYPE.
+     *
+     * #DB and #BP are deliberately NOT in the default set:
+     *   - Release builds have no YODA to consume them.
+     *   - In debug builds, guest DOS debuggers (DEBUG.COM, Soft-ICE, ...)
+     *     rely on INT3 going to the guest's IDT; intercepting #BP here
+     *     would steal their breakpoints.
+     * Both are added lazily by Nano_slow_yoda() when the user actually
+     * enables YODA single-step.
+     *
+     * Must stay before WHvSetupPartition, see hyperv_set_exception_bitmap().
+     */
+    {
+        UINT64 mask = ((UINT64)1 << WHvX64ExceptionTypeInvalidOpcodeFault)
+                    | ((UINT64)1 << WHvX64ExceptionTypeSegmentNotPresentFault)
+                    /* #GP: a protected-mode DPMI client's sensitive/privileged
+                     * instruction (or a genuine fault) #GPs.  CCPU routes every
+                     * PM #GP through host_exint_hook -> DpmiFaultHandler, which
+                     * emulates the sensitive instruction (DpmiEmulateInstruction)
+                     * or reflects a real fault to the client's own PM handler.
+                     * If we DON'T trap it, WHP delivers #GP natively to DOSX's
+                     * fault path, which reflects vector 13 down to real mode where
+                     * IVT[0Dh]'s saved handler is the unset BIOS UNEXP_INT stub
+                     * (F000:6F00) -> the guest livelocks in unexpected_int with
+                     * IF=0 and the timer frozen (Lotus/WOW derail).  Trap it so
+                     * DpmiFaultHandler handles it exactly as on CCPU. */
+                    | ((UINT64)1 << VECTOR_GP);
+        hyperv_set_exception_bitmap(mask);
+    }
+
     hr = WHvSetupPartition(g_Partition);
     if (FAILED(hr))
         haxmvm_panic("WHvSetupPartition failed (0x%08X)", hr);
@@ -2099,37 +2134,6 @@ cpu_init(
     )
 {
     hypervvm_init();
-
-    /*
-     * Ask WHP to intercept #UD and #NP -- this is the equivalent of HAXM's
-     * HAX_VCPU_IOCTL_SET_EXCBMP with VECTOR_UD | VECTOR_NP.  The vector
-     * numbers correspond to WHV_EXCEPTION_TYPE.
-     *
-     * #DB and #BP are deliberately NOT in the default set:
-     *   - Release builds have no YODA to consume them.
-     *   - In debug builds, guest DOS debuggers (DEBUG.COM, Soft-ICE, ...)
-     *     rely on INT3 going to the guest's IDT; intercepting #BP here
-     *     would steal their breakpoints.
-     * Both are added lazily by Nano_slow_yoda() when the user actually
-     * enables YODA single-step.
-     */
-    {
-        UINT64 mask = ((UINT64)1 << WHvX64ExceptionTypeInvalidOpcodeFault)
-                    | ((UINT64)1 << WHvX64ExceptionTypeSegmentNotPresentFault)
-                    /* #GP: a protected-mode DPMI client's sensitive/privileged
-                     * instruction (or a genuine fault) #GPs.  CCPU routes every
-                     * PM #GP through host_exint_hook -> DpmiFaultHandler, which
-                     * emulates the sensitive instruction (DpmiEmulateInstruction)
-                     * or reflects a real fault to the client's own PM handler.
-                     * If we DON'T trap it, WHP delivers #GP natively to DOSX's
-                     * fault path, which reflects vector 13 down to real mode where
-                     * IVT[0Dh]'s saved handler is the unset BIOS UNEXP_INT stub
-                     * (F000:6F00) -> the guest livelocks in unexpected_int with
-                     * IF=0 and the timer frozen (Lotus/WOW derail).  Trap it so
-                     * DpmiFaultHandler handles it exactly as on CCPU. */
-                    | ((UINT64)1 << VECTOR_GP);
-        hyperv_set_exception_bitmap(mask);
-    }
 
     /* Real-mode seed identical to the HAXM port. */
     state._cs.selector = 0;
