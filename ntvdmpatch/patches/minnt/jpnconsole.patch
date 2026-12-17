@@ -1,0 +1,169 @@
+--- NT4\private\mvdm\softpc.new\host\inc\nt_event.h
++++ nt\private\mvdm\softpc.new\host\inc\nt_event.h
+41a42,76
+> /*
+> ** NTVDM_JPN_CONSOLE is a bit mask over the places where the JAPAN/KOREA
+> ** builds manage console geometry differently from the US build.  A set bit
+> ** brings back the corresponding legacy path; JPNCON_ALL (63) restores all of
+> ** them, which is how these builds behaved before ntvdmx64 issue #339.
+> **
+> ** The legacy paths hang together: JPNCON_KEEPMODE excludes JAPAN/KOREA from
+> ** the shell-out keep-mode, so EventThreadKeepMode stays 0 and the console
+> ** geometry is restored on EVERY block rather than only on the last one, and
+> ** the rest read as compensation for that.  They are separately switchable
+> ** because they interact -- RESTORE short-circuits past KEEPMODE, and CAPTURE
+> ** decides what the final restore restores TO -- and because a bad combination
+> ** has to be bisectable in the field.
+> */
+> #define JPNCON_RESTORE  1   /* ResetConsoleState() restores unconditionally */
+> #define JPNCON_CLIP25   2   /* resizeWindow() clips height to 25 when CP!=437 */
+> #define JPNCON_CAPTURE  4   /* SetupConsoleMode() recaptures despite KeepMode */
+> #define JPNCON_RENEW    8   /* event thread renews on blocked_reason, not KeepMode */
+> #define JPNCON_KEEPMODE 16  /* no shell-out keep-mode, so every block restores */
+> #define JPNCON_LINES25  32  /* calcScreenParams() pins 25 lines of a 19px font */
+> #define JPNCON_NONE     0
+> #define JPNCON_ALL      (JPNCON_RESTORE | JPNCON_CLIP25  | JPNCON_CAPTURE | \
+>                          JPNCON_RENEW   | JPNCON_KEEPMODE | JPNCON_LINES25)
+> 
+> /*
+> ** With the variable unset the mask is JPNCON_DEFAULT: every divergence the
+> ** evidence showed to be accidental is off, and the one that looks deliberate
+> ** -- the DOS/V 25-line display -- is kept.  Note that the JPNCON_LINES25
+> ** branch is also the only place textAttr is ever assigned (nt_fulsc.c), so
+> ** clearing that bit paints black on black: JPNCON_NONE is there for the
+> ** experiment described at that site, not for use.
+> */
+> #define JPNCON_DEFAULT  JPNCON_LINES25
+> 
+> BOOL host_jpn_console(int which);
+--- NT4\private\mvdm\softpc.new\host\src\nt_event.c
++++ nt\private\mvdm\softpc.new\host\src\nt_event.c
+118a119,144
+> /*
+> ** NTVDM_JPN_CONSOLE - see nt_event.h for the individual bits.  The
+> ** JAPAN/KOREA builds manage console geometry in six places where the US
+> ** build leaves it alone, all of them written for DOS/V's assumption that the
+> ** console IS the DOS screen.  On a modern conhost they make the console
+> ** oscillate between the DOS geometry and the caller's, and conhost reflows
+> ** the contents each way -- which is how the guest ends up repainting
+> ** cmd.exe's banner (ntvdmx64 issue #339).  The default therefore takes the
+> ** US behaviour everywhere except the DOS/V 25-line display; set the variable
+> ** to 63 for the old behaviour, or to a subset of the bits to bisect it.
+> */
+> GLOBAL BOOL host_jpn_console(int which)
+> {
+>     static BOOL checked = FALSE;
+>     static int  mask = JPNCON_DEFAULT;
+> 
+>     if (!checked)
+>     {
+>         char *env;
+>         checked = TRUE;
+>         if ((env = host_getenv("NTVDM_JPN_CONSOLE")) != NULL)
+>             mask = atoi(env);
+>     }
+>     return (mask & which) ? TRUE : FALSE;
+> }
+> 
+1688c1714,1737
+< #endif
+---
+> #endif // !JAPAN && !KOREA
+> 
+> #if defined(JAPAN) || defined(KOREA)
+>     /*
+>     ** The block above -- which records the mode across a shell-out so that
+>     ** ResetConsoleState() leaves the console alone -- has always been
+>     ** compiled out here, so EventThreadKeepMode stays 0 for JAPAN/KOREA and
+>     ** ResetConsoleState()'s
+>     **     if (!EventThreadKeepMode && StreamIoSwitchOn && ...)
+>     ** is therefore true on EVERY block, not just on the last one.  Each
+>     ** shell-out thus restores the caller's screen buffer (80x9001), after
+>     ** which resizeWindow() pulls the window back to buffer row 0 while the
+>     ** DOS session's content is further down -- so copyConsoleToRegen() seeds
+>     ** the regen from cmd.exe's banner and the guest repaints that.  This is
+>     ** the difference against the US build, which keeps its 80x25 buffer for
+>     ** the whole shell-out and only restores on the way out.
+>     ** Clear JPNCON_KEEPMODE to take the US behaviour.
+>     */
+>     if (!host_jpn_console(JPNCON_KEEPMODE) &&
+>         (CntrlHandlerState & CNTRL_SHELLCOUNT))
+>     {
+>         EventThreadKeepMode = ((DWORD) sas_hw_at_no_check(vd_rows_on_screen)) + 1;
+>     }
+> #endif // JAPAN || KOREA
+1911c1960,1961
+<     if (event_thread_blocked_reason == 1 &&
+---
+>     if ((host_jpn_console(JPNCON_RENEW) ? (event_thread_blocked_reason == 1)
+>                                         : (EventThreadKeepMode == 0)) &&
+--- NT4\private\mvdm\softpc.new\host\src\nt_fulsc.c
++++ nt\private\mvdm\softpc.new\host\src\nt_fulsc.c
+701,702c701,717
+<     // Japanese mode is only 25 lines, now.
+<     if (is_us_mode() && ( GetConsoleOutputCP() == 437 ))
+---
+>     /*
+>     ** Japanese mode is only 25 lines, now.  Outside US mode the ladder below
+>     ** is skipped entirely and the geometry is pinned to 25 lines of a
+>     ** 19-scanline font (640x475), which is the DOS/V display $DISP.SYS
+>     ** draws -- so resizeWindow() then pulls any taller console back to
+>     ** 80x25.  That is a real constraint while the guest paints through
+>     ** DOS/V, which is why this bit is the one that stays on by default.
+>     **
+>     ** Clearing it is NOT currently usable: the 25-line branch below is also
+>     ** the only place textAttr is ever assigned, so taking the ladder instead
+>     ** leaves textAttr at 0 and every cell written through it is black on
+>     ** black -- a blank console.  Giving JAPAN 43/50-line modes means seeding
+>     ** textAttr on both paths and teaching DOS/V a font other than 19px; the
+>     ** bit exists to make that experiment possible, not because it works.
+>     */
+>     if ((is_us_mode() && ( GetConsoleOutputCP() == 437 )) ||
+>         !host_jpn_console(JPNCON_LINES25))
+1092c1107,1110
+< #if !defined(JAPAN) && !defined(KOREA)
+---
+> #if defined(JAPAN) || defined(KOREA)
+>         if (host_jpn_console(JPNCON_RESTORE) ||
+>             (!EventThreadKeepMode && StreamIoSwitchOn && !host_stream_io_enabled))
+> #else
+1093a1112
+> #endif
+1095d1113
+< #endif // !JAPAN && !KOREA
+1104d1121
+< #if !defined(JAPAN) && !defined(KOREA)
+1106d1122
+< #endif // !JAPAN && !KOREA
+2525a2542,2550
+>     /*
+>     ** NOTE: startCol/startLine address OUR regen while ReadConsoleOutput
+>     ** takes an absolute screen-buffer rectangle, so these agree only while
+>     ** the window sits at buffer origin.  Offsetting by srWindow.Left/Top was
+>     ** tried and removed again: in every trace resizeWindow() has already
+>     ** moved the window to row 0 by the time this runs, so the offset is
+>     ** always zero and the change could not be shown to alter any outcome.
+>     ** It is left out rather than shipped unvalidated.
+>     */
+--- NT4\private\mvdm\softpc.new\host\src\nt_graph.c
++++ nt\private\mvdm\softpc.new\host\src\nt_graph.c
+2518c2518
+<         if ( GetConsoleCP() != 437 ) {
+---
+>         if ( host_jpn_console(JPNCON_CLIP25) && GetConsoleCP() != 437 ) {
+--- NT4\private\mvdm\softpc.new\host\src\nt_hosts.c
++++ nt\private\mvdm\softpc.new\host\src\nt_hosts.c
+289c289,291
+< #if !defined(JAPAN) && !defined(KOREA)
+---
+> #if defined(JAPAN) || defined(KOREA)
+>     if (host_jpn_console(JPNCON_CAPTURE) || !EventThreadKeepMode)
+> #else
+290a293
+> #endif
+292d294
+< #endif // !JAPAN && !KOREA
+295d296
+< #if !defined(JAPAN) && !defined(KOREA)
+297d297
+< #endif // !JAPAN && !KOREA

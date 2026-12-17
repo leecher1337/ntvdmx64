@@ -1,0 +1,217 @@
+--- NT4\private\mvdm\softpc.new\host\src\nt_hosts.c
++++ nt\private\mvdm\softpc.new\host\src\nt_hosts.c
+18a19,20
+> #include <stdlib.h>
+> #include <stdarg.h>
+120a123,314
+> /*
+> ** A host whose system ANSI codepage is DBCS offers only East Asian TrueType
+> ** console faces: conhost latches gfIsDBCSACP from the ANSI codepage once, in
+> ** ConsoleServerInitialization, and FontEnum() then rejects every face whose
+> ** charset is not SHIFTJIS/HANGEUL/GB2312/BIG5.  Those faces carry the box
+> ** drawing characters in the full width JIS X 0208 keisen block, and conhost
+> ** places glyphs by the font's own advance widths (SB_ConsolePolyTextOut passes
+> ** pdx = 0), so each one overdraws its neighbour - the smeared edit.com menu
+> ** frame of ntvdmx64 issue #339.  The console codepage has nothing to do with
+> ** it, which is why chcp 437 and the DOS/V "us" command do not help.
+> **
+> ** The raster font has no such problem, so select it - but only while the guest
+> ** actually wants a US text screen.  In DOS/V Japanese mode the East Asian face
+> ** is REQUIRED to draw the guest's own kanji, and only NTVDM knows which mode
+> ** the guest is in; that is why this lives here rather than in ldntvdm, which
+> ** can only act once when the process starts.  SetupConsoleMode() runs at VDM
+> ** init and again on every resume from a shell-out, so the choice is revisited
+> ** whenever we take the console back.
+> **
+> ** Set NTVDM_CONSOLE_FONT=0 to leave the console font alone entirely.
+> */
+> #ifndef TMPF_TRUETYPE
+> #define TMPF_TRUETYPE 0x04
+> #endif
+> 
+> /* The build SDK predates CONSOLE_FONT_INFOEX; layout must match wincon.h. */
+> typedef struct _VDM_CONSOLE_FONT_INFOEX {
+>     ULONG cbSize;
+>     DWORD nFont;
+>     COORD dwFontSize;
+>     UINT  FontFamily;
+>     UINT  FontWeight;
+>     WCHAR FaceName[LF_FACESIZE];
+> } VDM_CONSOLE_FONT_INFOEX;
+> 
+> typedef BOOL (WINAPI *PFNGETCONSOLEFONTEX)(HANDLE, BOOL, VDM_CONSOLE_FONT_INFOEX *);
+> typedef BOOL (WINAPI *PFNSETCONSOLEFONTEX)(HANDLE, BOOL, VDM_CONSOLE_FONT_INFOEX *);
+> 
+> static VDM_CONSOLE_FONT_INFOEX SavedConsoleFont;
+> static BOOL ConsoleFontSwitched = FALSE;
+> 
+> static BOOL AnsiCodePageIsDbcs(void)
+> {
+>     CPINFO cpi;
+> 
+>     return GetCPInfo(GetACP(), &cpi) && cpi.MaxCharSize > 1;
+> }
+> 
+> static BOOL ResolveConsoleFontApi(PFNGETCONSOLEFONTEX *pfnGet, PFNSETCONSOLEFONTEX *pfnSet)
+> {
+>     HMODULE hK32 = GetModuleHandle("kernel32.dll");
+> 
+>     if (!hK32)
+>         return FALSE;
+>     /* Vista and up; resolved dynamically so this still runs on older hosts. */
+>     *pfnGet = (PFNGETCONSOLEFONTEX)GetProcAddress(hK32, "GetCurrentConsoleFontEx");
+>     *pfnSet = (PFNSETCONSOLEFONTEX)GetProcAddress(hK32, "SetCurrentConsoleFontEx");
+>     return *pfnGet != NULL && *pfnSet != NULL;
+> }
+> 
+> /* Diagnostics for the above.  DbgPrint() is ntdll's kernel debugger channel and
+> ** is invisible in DebugView from a 32 bit NTVDM, so this has to go out through
+> ** OutputDebugStringA.  Set NTVDM_CONSOLE_FONT_TRACE to switch it on. */
+> static void ConsFontTrace(char *pszFmt, ...)
+> {
+>     static int fTrace = -1;
+>     char szBuf[256];
+>     va_list ap;
+> 
+>     if (fTrace == -1)
+>         fTrace = (getenv("NTVDM_CONSOLE_FONT_TRACE") != NULL);
+>     if (!fTrace)
+>         return;
+> 
+>     strcpy(szBuf, "NTVDM CONSFONT: ");
+>     va_start(ap, pszFmt);
+>     _vsnprintf(szBuf + 16, sizeof(szBuf) - 18, pszFmt, ap);
+>     va_end(ap);
+>     szBuf[sizeof(szBuf) - 2] = '\0';
+>     strcat(szBuf, "\n");
+>     OutputDebugStringA(szBuf);
+> }
+> 
+> /* The font belongs to the screen buffer that is on screen.  NTVDM creates its
+> ** own buffer (sc.ScreenBufHandle) and activates it well after host init, so
+> ** sc.OutputHandle - the inherited CONOUT$ - is the wrong target once that has
+> ** happened. */
+> static HANDLE ConsFontTarget(void)
+> {
+>     return sc.ActiveOutputBufferHandle ? sc.ActiveOutputBufferHandle
+>                                        : sc.OutputHandle;
+> }
+> 
+> void host_sync_console_font(void)
+> {
+>     PFNGETCONSOLEFONTEX pfnGet;
+>     PFNSETCONSOLEFONTEX pfnSet;
+>     VDM_CONSOLE_FONT_INFOEX cfi;
+>     char *pszEnv;
+>     BOOL fWantRaster;
+> 
+>     /* Someone else is presenting this console - their font, not ours. */
+>     if (host_console_hands_off())
+>     {
+>         ConsFontTrace("skip: console hands off (stdout redirected)");
+>         return;
+>     }
+> 
+>     if ((pszEnv = getenv("NTVDM_CONSOLE_FONT")) != NULL && *pszEnv == '0')
+>     {
+>         ConsFontTrace("skip: NTVDM_CONSOLE_FONT=0");
+>         return;
+>     }
+> 
+>     /* A single byte ANSI codepage host has none of this trouble and a TrueType
+>     ** console font is the better choice there, so never touch it. */
+>     if (!AnsiCodePageIsDbcs())
+>     {
+>         ConsFontTrace("skip: ANSI codepage %d is SBCS", GetACP());
+>         return;
+>     }
+> 
+>     if (!ResolveConsoleFontApi(&pfnGet, &pfnSet))
+>     {
+>         ConsFontTrace("skip: no [GS]etCurrentConsoleFontEx");
+>         return;
+>     }
+> 
+> #if defined(JAPAN) || defined(KOREA)
+>     /* DOS/V Japanese mode needs the East Asian face for the guest's own text. */
+>     fWantRaster = is_us_mode();
+> #else
+>     fWantRaster = TRUE;
+> #endif
+> 
+>     memset(&cfi, 0, sizeof(cfi));
+>     cfi.cbSize = sizeof(cfi);
+>     if (!pfnGet(ConsFontTarget(), FALSE, &cfi))
+>     {
+>         ConsFontTrace("GetCurrentConsoleFontEx failed: %d", GetLastError());
+>         return;
+>     }
+>     ConsFontTrace("want_raster=%d switched=%d current family=%X %dx%d",
+>                   fWantRaster, ConsoleFontSwitched, cfi.FontFamily,
+>                   cfi.dwFontSize.X, cfi.dwFontSize.Y);
+> 
+>     if (fWantRaster)
+>     {
+>         if (!(cfi.FontFamily & TMPF_TRUETYPE))
+>         {
+>             ConsFontTrace("nothing to do (already a raster font)");
+>             return;
+>         }
+> 
+>         /* Only the first switch records what to go back to. */
+>         if (!ConsoleFontSwitched)
+>             SavedConsoleFont = cfi;
+>         cfi.FontFamily = FF_DONTCARE;
+>         cfi.FontWeight = FW_NORMAL;
+>         /* Keep the cell size: the window must not resize under the user. */
+>         memcpy(cfi.FaceName, L"Terminal", sizeof(L"Terminal"));
+>         if (!pfnSet(ConsFontTarget(), FALSE, &cfi))
+>         {
+>             ConsFontTrace("SetCurrentConsoleFontEx(Terminal) failed: %d", GetLastError());
+>             return;
+>         }
+>         memset(&cfi, 0, sizeof(cfi));
+>         cfi.cbSize = sizeof(cfi);
+>         if (pfnGet(ConsFontTarget(), FALSE, &cfi) && !(cfi.FontFamily & TMPF_TRUETYPE))
+>         {
+>             ConsoleFontSwitched = TRUE;
+>             ConsFontTrace("switched to raster, family=%X %dx%d",
+>                           cfi.FontFamily, cfi.dwFontSize.X, cfi.dwFontSize.Y);
+>         }
+>         else
+>         {
+>             /* Could not get a raster font at this cell size - put it back
+>             ** rather than leave the console half changed. */
+>             ConsFontTrace("read back still TrueType (family=%X), restoring",
+>                           cfi.FontFamily);
+>             pfnSet(ConsFontTarget(), FALSE, &SavedConsoleFont);
+>         }
+>     }
+>     else if (ConsoleFontSwitched)
+>     {
+>         /* Guest went back to DOS/V mode: it needs its own font again. */
+>         ConsFontTrace("guest left US mode, restoring original font");
+>         pfnSet(ConsFontTarget(), FALSE, &SavedConsoleFont);
+>         ConsoleFontSwitched = FALSE;
+>     }
+> }
+> 
+302a497,499
+>     /* Revisit the console font every time we take the console - see the
+>     ** comment on host_sync_console_font() above. */
+>     host_sync_console_font();
+--- NT4\private\mvdm\softpc.new\base\inc\video.h
++++ nt\private\mvdm\softpc.new\base\inc\video.h
+377a378,381
+> /* Implemented host side (nt_hosts.c): pick the console font the guest's
+> ** current text mode needs on a DBCS host.  Declared here because both the
+> ** host side and video.c call it and this is the header they share. */
+> void host_sync_console_font( void );
+--- NT4\private\mvdm\softpc.new\base\video\video.c
++++ nt\private\mvdm\softpc.new\base\video\video.c
+501a502,506
+> 
+>     /* is_us_mode() just changed: the console font the guest needs changed
+>     ** with it.  SetupConsoleMode() only re-runs at init and on resume, which
+>     ** is too coarse - a us/jp switch inside a running VDM never reaches it. */
+>     host_sync_console_font();

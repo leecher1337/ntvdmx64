@@ -8,7 +8,7 @@
 > #endif
 --- NT4\private\mvdm\softpc.new\host\src\nt_fulsc.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_fulsc.c
-3342c3342,3343
+3367c3367,3368
 <     mode |= (ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT);
 ---
 >     mode |= (ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS);

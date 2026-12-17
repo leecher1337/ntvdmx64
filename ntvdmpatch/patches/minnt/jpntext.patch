@@ -1,0 +1,125 @@
+--- NT4\private\mvdm\softpc.new\host\src\nt_cga.c
++++ nt\private\mvdm\softpc.new\host\src\nt_cga.c
+86c86,101
+< #if (defined(JAPAN) || defined(KOREA)) && defined(i386)
+---
+> /*
+> ** The JAPAN/KOREA override below drops the compile-time TEXT_INCVAL so that
+> ** nt_text() can shadow it with a run-time one, and it keys off i386 -- but
+> ** what it actually assumes is the MONITOR console cell layout, a packed
+> ** {char,attr} pair.  In a non-MONITOR build, which every CCPU/HAXM/WHP build
+> ** is, the regen is the 4-byte interleaved plane array (EGA_plane01 ==
+> ** EGA_planes, +2 == plane23), so the 4 above is already the right value.
+> **
+> ** conhost picks its own VDM cell size with the same #ifdef i386 trick (ntcon
+> ** _output.h: i386 -> SIZEOF_VGA_CELL 2, otherwise 4), and on x64 Windows
+> ** conhost is an x64 binary, so it takes the 4-byte branch.  NTVDM is 32-bit
+> ** and does define i386, so the override computed 2 and the console consumed
+> ** two of our cells for every cell it displayed -- every second character and
+> ** half the rows (ntvdmx64 issue #339).  i386 here only ever meant MONITOR.
+> */
+> #if (defined(JAPAN) || defined(KOREA)) && defined(i386) && defined(MONITOR)
+88c103
+< #endif // (JAPAN || KOREA) && i386
+---
+> #endif // (JAPAN || KOREA) && i386 && MONITOR
+119c134
+<         #ifdef i386
+---
+>         #if defined(i386) && defined(MONITOR)   /* 4-byte cell: keep EGA planes */
+121c136
+<         #endif // i386
+---
+>         #endif // i386 && MONITOR
+278c293
+<     #if defined(JAPAN) && defined(i386)
+---
+>     #if defined(JAPAN) && defined(i386) && defined(MONITOR)
+281,282c296,297
+<     #endif // JAPAN && i386
+<     #if defined(KOREA) && defined(i386)
+---
+>     #endif // JAPAN && i386 && MONITOR
+>     #if defined(KOREA) && defined(i386) && defined(MONITOR)
+284c299
+<     #endif // KOREA && i386
+---
+>     #endif // KOREA && i386 && MONITOR
+391a407,417
+>         /*
+>         ** Note the asymmetry: the destination is bounded - endBuffer stops
+>         ** the loop at the end of textBuffer - but pScreenText is not, and
+>         ** nothing here checks the read against the end of the regen it came
+>         ** from.  A bounds check against the EGA plane array was written while
+>         ** chasing a crash inside RtlCopyMemory under NTVDM_JPN_CONSOLE=0 and
+>         ** never once fired; the crash turned out to follow from the console
+>         ** geometry the JAPAN build was asking for, which is fixed in
+>         ** nt_event.c, so the check is deliberately not shipped.  If a repaint
+>         ** is ever seen to walk off the regen again, that is what to put back.
+>         */
+--- NT4\private\mvdm\softpc.new\base\video\video.c
++++ nt\private\mvdm\softpc.new\base\video\video.c
+507c507,515
+<     #ifdef i386
+---
+>     /* MONITOR, not i386: set_screen_ptr() hands out a HOST pointer, and the
+>      * values used here (0xB8000 / DosvVramPtr) are guest-PHYSICAL addresses.
+>      * They coincide only under MONITOR, where the VDM's first megabyte is
+>      * mapped at host VA 0.  In a CCPU/HAXM/WHP build guest RAM lives at
+>      * Start_of_M_area, so this points the text engine at a wild address --
+>      * and the regen there is 2 bytes/cell while the non-MONITOR pipeline
+>      * reads 4 (ntvdmx64 issue #339: garbled screen after a VDM resume).
+>      * Non-MONITOR builds keep the EGA plane array set by set_up_screen_ptr. */
+>     #if defined(i386) && defined(MONITOR)
+544c552
+<     #endif // i386
+---
+>     #endif // i386 && MONITOR
+3293c3301,3310
+<     #ifdef i386
+---
+>     /*
+>     ** MONITOR, not i386: both arms below index get_screen_ptr(), and the !i386
+>     ** arm is the one written for a 4-byte-per-cell regen.  A non-MONITOR build
+>     ** has exactly that regen - the interleaved EGA plane array - however i386
+>     ** is defined, so walking it at 2 bytes/cell reads a real cell, then the
+>     ** plane 2/3 bytes behind it, then the next cell: every other "character"
+>     ** handed back is plane junk.  Same mistake as the TEXT_INCVAL override in
+>     ** nt_cga.c (ntvdmx64 issue #339); see SetVram() in this file.
+>     */
+>     #if defined(i386) && defined(MONITOR)
+3298c3315
+<     #else // !i386
+---
+>     #else // !i386 || !MONITOR
+3302,3303c3319,3320
+<         Offset = get_screen_ptr( row * get_bytes_per_line()*2 + (col * 4) );
+<     #endif  // !i386
+---
+>         Offset = (unsigned short*)get_screen_ptr( row * get_bytes_per_line()*2 + (col * 4) );
+>     #endif  // !i386 || !MONITOR
+3312c3329
+<     #ifdef i386
+---
+>     #if defined(i386) && defined(MONITOR)
+3317c3334
+<     #else // !i386
+---
+>     #else // !i386 || !MONITOR
+3319c3336
+<     #endif  // !i386
+---
+>     #endif  // !i386 || !MONITOR
+--- NT4\private\mvdm\softpc.new\base\video\ega_vide.c
++++ nt\private\mvdm\softpc.new\base\video\ega_vide.c
+1371c1371,1374
+<             #ifdef i386
+---
+>             /* MONITOR, not i386 - the addresses below are guest-physical and
+>              * set_screen_ptr() takes a host pointer; see SetVram() in video.c
+>              * for why those only coincide under MONITOR. */
+>             #if defined(i386) && defined(MONITOR)
+1386c1389
+<             #endif // i386
+---
+>             #endif // i386 && MONITOR

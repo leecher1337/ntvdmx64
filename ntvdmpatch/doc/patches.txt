@@ -25,6 +25,20 @@ console.patch       - Fixes console startup bug that would otherwise not init
 conshandsoff.patch  - Fixes a problem where a console that gets initiated
                       from a batch-file but loads a driver like ANSI.sYS in
                       config.nt doesn't display console output correctly
+consredir.patch     - Three console/redirection fixes that are not language
+                      specific: (1) a stdout handle that answers
+                      FILE_TYPE_UNKNOWN is unusable, not redirected, and must
+                      not latch stdoutRedirected for the whole of startup;
+                      (2) when redirection ends the console is refitted to the
+                      VDM buffer, but only if it does not already fit, so a
+                      console the user resized on purpose ("mode con lines=50")
+                      is left alone; (3) the emulated cursor is written
+                      whenever we paint - the redirection flag describes the
+                      last command dispatched, not the shell, so gating on it
+                      dropped every keystroke's cursor advance after a
+                      pipeline such as "mem /c | more" - and is offset by the
+                      console window origin so it cannot land in the middle of
+                      a scrolled page.
 comments.patch      - Adds back the fun to MINNT source where some lamers
                       removed all filthy comments and even the easteregg in 
                       YODA
@@ -86,6 +100,36 @@ gdpvar.patch        - The CCPU definitions copied over from CVIDC do not
                       include some necessary state words, this adds them.
 heartbeat.patch     - This prevents a freeze of the idle timer
 include.patch       - Patches some missing includes
+jpnconsole.patch    - The JAPAN/KOREA builds manage console geometry in six
+                      places where the US build leaves it alone, written for
+                      DOS/V's assumption that the console IS the DOS screen.
+                      The root of it: the shell-out keep-mode is compiled out
+                      for JAPAN/KOREA, so EventThreadKeepMode stays 0 and
+                      ResetConsoleState() restores the caller's 80x9001 buffer
+                      on EVERY block instead of only the last one; the window
+                      is then dragged to buffer row 0 and the regen is seeded
+                      from cmd.exe's banner, which the guest repaints
+                      (ntvdmx64 issue #339).  This takes the US behaviour by
+                      default and puts the six divergences behind the
+                      NTVDM_JPN_CONSOLE bit mask (see nt_event.h; 63 restores
+                      all of them) so a regression can be bisected in the
+                      field.  Only the DOS/V 25-line display stays on.
+jpntext.patch       - JAPAN/KOREA text rendering on a non-MONITOR build: four
+                      #ifdef i386 tests that really meant MONITOR.  NTVDM is
+                      32-bit and so defines i386, but conhost on x64 picks the
+                      4-byte VDM cell, so the JPN override computed 2 and the
+                      console consumed two cells per displayed cell - every
+                      second character and half the rows.  Two more hand
+                      set_screen_ptr() a guest-PHYSICAL address (0xB8000 /
+                      DosvVramPtr), which is only a host pointer under
+                      MONITOR; outside it the text engine was pointed at a
+                      wild address (ntvdmx64 issue #339).  The fourth is the
+                      $DISP.SYS read-string service (INT 10h AH=13h, op 10h)
+                      in vd_write_string(), which walked get_screen_ptr() at
+                      2 bytes/cell while its own !i386 arm uses 4, so every
+                      other "character" it handed back was EGA plane 2/3
+                      junk; it now takes that arm, which does nothing in US
+                      mode exactly as on the RISC builds it was written for.
 makefiles.patch     - This is a CRUDE HACK(!) for the Makefiles of NTVDM to
                       forcefully compile a CCPU (emulated) Version without
                       MONITOR on i386. We should definitely fix them, i.e. 
@@ -125,6 +169,28 @@ timerstdy.patch     - Helps that the timer tick rate is steady and not
                       fluctuating.
 quicked.patch       - Disable Quick edit when entering DOS app or graphics mode
                       to prevent conhost-crashes
+rasterfont.patch    - On a host whose system ANSI codepage is DBCS, conhost only
+                      offers East Asian TrueType console faces: it latches
+                      gfIsDBCSACP from the ANSI codepage once at startup and
+                      FontEnum() then rejects every face whose charset is not
+                      SHIFTJIS/HANGEUL/GB2312/BIG5. Those faces carry the box
+                      drawing characters in the full width JIS X 0208 keisen
+                      block, and conhost positions glyphs by the font's own
+                      advance widths (SB_ConsolePolyTextOut passes pdx = 0), so
+                      each one overdraws its neighbour - edit.com's menu frames
+                      come out smeared (ntvdmx64 issue #339). It does not depend
+                      on the console codepage, which is why chcp 437 and the
+                      DOS/V "us" command do not help, and nothing the VDM can set
+                      reaches it. So select the Terminal raster font instead,
+                      from SetupConsoleMode() and again from SetDBCSVector(),
+                      which is the one place is_us_mode() can flip - a us/jp
+                      switch inside a running VDM never reaches SetupConsoleMode.
+                      JAPAN/KOREA builds only do it while the guest is in US
+                      mode; DOS/V Japanese mode needs the East Asian face for the
+                      guest's own text, and only NTVDM knows which mode that is.
+                      A single byte ANSI codepage host is never touched.
+                      NTVDM_CONSOLE_FONT=0 disables it, NTVDM_CONSOLE_FONT_TRACE
+                      logs each decision via OutputDebugStringA.
 vdmredir.patch      - Some LAN Manager APIs for the VDM redirector have been 
                       ripped out in newer Windows Versions (Vista+?). Therefore
                       VDMREDIR.DLL was unable to load on newer Windows versions,

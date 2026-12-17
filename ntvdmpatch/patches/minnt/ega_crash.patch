@@ -146,11 +146,11 @@
 779a780,781
 > #elif defined(V7VGA)
 > 	if(!video_copy) video_copy = (byte *) host_malloc(0x80000);
-1956c1958
+1977c1979
 <                     (get_256_colour_mode() ? 2 : 1);
 ---
 >                     ((get_256_colour_mode() && !get_seq_chain4_mode()) ? 2 : 1);
-2710a2713,2718
+2731a2734,2739
 > 		/* Some applications start us with hidden console, but expect us
 > 		 * to pop up in fullscreen, once we initialize graphics,
 > 		 * therefore ensure that we get visible

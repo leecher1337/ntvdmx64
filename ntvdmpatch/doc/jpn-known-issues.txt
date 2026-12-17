@@ -1,0 +1,178 @@
+Known issues, environment traps and deliberate non-fixes of JPN builds
+----------------------------------------------------------------------
+
+Things that are understood but not (or not fully) fixed, and things that look
+like NTVDM bugs but are not.  Read this before chasing a console rendering
+problem on a Far East Windows installation.
+
+  1. DBCS hosts: console font and code page
+  2. Console registry keys: when the console "goes random"
+  3. Why the ldntvdm OEM NLS table route no longer works
+  4. JAPAN/KOREA 43 and 50 line modes
+  5. Shell-out geometry on JAPAN/KOREA builds
+  6. Deliberately not shipped
+
+
+1. DBCS hosts: console font and code page
+-----------------------------------------
+On a host whose system ANSI code page is DBCS (Japanese 932, Korean 949,
+Chinese 936/950) a VDM text screen can come out wrong in TWO entirely
+different ways.  They have different causes and different cures, and telling
+them apart is the first thing to do.
+
+  SYMPTOM A - wrong characters.  Box drawing characters appear as Japanese
+  (or Chinese/Korean) text.  Layout and geometry are correct.
+    Cause: the console OUTPUT code page is 932, so the guest's CP437/CP850
+    box drawing bytes are read as Shift-JIS.
+    Cure: set the console code page - "chcp 437" (or 850), or the DOS/V "us"
+    command in a JAPAN build.
+    Note it is FONT INDEPENDENT: it happens with the raster font too.  If you
+    see it on Terminal, it is symptom A and the font is not the problem.
+
+  SYMPTOM B - correct characters, smeared.  The right glyphs are drawn, but
+  each one is also drawn again beside itself, so menu frames turn to fuzz.
+    Cause: the console font.  See below.
+    Cure: rasterfont.patch, or select Terminal by hand.
+
+Symptom B in detail.  conhost latches
+
+    gfIsDBCSACP = IsAvailableEastAsianCodePage(WINDOWSCP);
+
+once, in ConsoleServerInitialization, from the system ANSI code page.  While
+that flag is set, FontEnum() rejects every TrueType face whose charset is not
+SHIFTJIS, HANGEUL, GB2312 or BIG5 (bit mask 323 over lfCharSet - 0x80), so the
+console font list offers only East Asian faces plus the Terminal raster font -
+on a Japanese Windows 11 there is no Consolas and no Lucida Console to pick.
+Those faces carry the box drawing characters in the full width JIS X 0208
+keisen block, and SB_ConsolePolyTextOut() hands each run to PolyTextOutW()
+with pdx = 0, so glyphs are positioned by the font's own advance widths.
+A full width glyph in a one cell slot overdraws its neighbour.
+
+Consequences worth knowing:
+
+  * It does NOT depend on the console code page.  "chcp 437", "chcp 850" and
+    the DOS/V "us" command all leave it alone, because gfIsDBCSACP comes from
+    the ANSI code page, not the console one.
+  * It does NOT depend on the NTVDM build.  The font comes from the host, so a
+    GER/US build on a Japanese host smears exactly like a JAPAN build does.
+  * Nothing the VDM can set reaches it: the decision is made before NTVDM
+    exists.
+
+rasterfont.patch therefore selects the Terminal raster font instead, from
+SetupConsoleMode() (VDM init and every resume) and again from SetDBCSVector(),
+which is the one place is_us_mode() can flip - a us/jp switch inside a running
+VDM never reaches SetupConsoleMode().  JAPAN/KOREA builds only do it while the
+guest is in US mode, because DOS/V Japanese mode NEEDS the East Asian face to
+draw the guest's own kanji, and only NTVDM knows which mode that is.  A single
+byte ANSI code page host is never touched at all.
+
+  NTVDM_CONSOLE_FONT=0        leave the console font alone entirely
+  NTVDM_CONSOLE_FONT_TRACE=1  log every decision via OutputDebugStringA,
+                              prefix "NTVDM CONSFONT:" (DebugView)
+
+Remaining limitation, by design: launching edit.com directly on a JAPAN
+console does not switch the font.  ega_set_mode() only forces US mode when the
+video mode is not one of 0x03/0x11/0x12/0x72/0x73, and edit.com uses mode 3,
+which is a legitimate DOS/V text mode.  In mode 3 there is no signal that
+distinguishes a US application from a Japanese one; "us" is the user's
+explicit statement of intent.  Run "us" first, or select Terminal by hand.
+
+NOT A BUG: backslash drawn as a Yen sign.  In CP932 byte 0x5C is YEN SIGN, so
+Japanese fonts deliberately draw U+005C REVERSE SOLIDUS with a Yen glyph.  The
+character is still U+005C, which is why paths and commands keep working.  It
+shows up in ordinary Win32 edit controls too once a Japanese UI font is in
+use.  Nothing to do with the above and nothing to fix.
+
+
+2. Console registry keys: when the console "goes random"
+--------------------------------------------------------
+Symptom: the same shortcut sometimes opens a US console and sometimes a
+Japanese one; a font you selected does not stick; the font fails to toggle on
+a us/jp switch even though the code is running.
+
+conhost stores console settings PER WINDOW TITLE, and GetRegistryValues()
+reads them from
+
+    HKCU\Console                  defaults; used when the title is empty
+    HKCU\Console\<mangled title>  per title, eg
+                                  %SystemRoot%_system32_cmd.exe
+
+Relevant values: CodePage, FaceName, FontSize, ModeFontPairs.  ModeFontPairs
+is a table of 16 byte entries associating a code page with a font, which is
+how "the font for us mode" and "the font for jp mode" are remembered
+separately.
+
+Two traps:
+
+  * A stale ModeFontPairs entry can name a font that does not exist on this
+    host (eg after the font list changed).  conhost resolves it to nothing and
+    the mode switch silently does not change the font.  Selecting the wanted
+    font by hand WHILE IN THAT MODE rewrites the entry and fixes it.
+  * The "East Asian code page is corrected back to OEMCP" rule in
+    GetRegistryValues() is gated on the title being empty, ie it applies ONLY
+    to the defaults.  A per title key can pin a console to 437 or 932
+    permanently with nothing correcting it.
+
+To inspect:   reg query "HKCU\Console" /s
+Deleting a stale per title subkey makes that console fall back to the
+defaults, where the OEMCP correction does apply.  This is environmental; there
+is nothing for NTVDM to do about it, but it is not random and it is
+inspectable.  Rule it out before believing a console test result.
+
+
+3. Why the ldntvdm OEM NLS table route no longer works
+------------------------------------------------------
+ldntvdm's OEMCP_FixNLSTable() exists because Windows 11 stopped populating
+PEB->OemCodePageData, which crashed conhost when a VDM ran with an OEM code
+page and a TrueType font.  It maps the OEM code page's NLS table and stores it
+in the PEB, then calls OEMCP_CallInitializeCustomCP() to make conhost re-read
+it.
+
+That second half is dead on current Windows 11: InitializeCustomCP no longer
+exists in ConhostV1.dll (verified absent from both the symbol bearing
+decompilation and the binary's strings), so the symbol cache lookup correctly
+fails with C0000034.  Setting the PEB field alone is not enough, because
+conhost reaches the tables through RtlUnicodeToOemN / RtlMultiByteToUnicodeN /
+RtlConsoleMultiByteToUnicodeN, which use ntdll's internal translation tables -
+built from the PEB during process initialisation, long before ldntvdm writes
+to it.  InitializeCustomCP was the re-initialisation entry point and it is
+gone.
+
+So do not try to fix DBCS console rendering through PEB->OemCodePageData.  An
+attempt to install the 437 table instead of the system OEM one was made and
+reverted: it ran, it installed the table, and it changed nothing.
+
+
+4. JAPAN/KOREA 43 and 50 line modes
+-----------------------------------
+JAPAN/KOREA builds are pinned to 25 lines of a 19 scanline font (640x475),
+which is the DOS/V display $DISP.SYS draws; resizeWindow() pulls any taller
+console back to 80x25.  That is a real constraint while the guest paints
+through DOS/V, which is why JPNCON_LINES25 is on by default
+(see host/inc/nt_event.h for the whole NTVDM_JPN_CONSOLE bit mask).
+
+Clearing that bit is NOT currently usable: the 25 line branch in nt_fulsc.c is
+also the only place textAttr is ever assigned, so taking the other path leaves
+textAttr at 0 and every cell written through it is black on black - a blank
+console.  Giving JAPAN 43/50 line modes means seeding textAttr on both paths
+AND teaching DOS/V a font other than 19px.  The bit exists to make that
+experiment possible, not because it works.
+
+
+5. Shell-out geometry on JAPAN/KOREA builds
+-------------------------------------------
+The block that records the console mode across a shell-out has always been
+compiled out for JAPAN/KOREA, so EventThreadKeepMode stays 0 and
+ResetConsoleState() restores the caller's screen buffer on EVERY block rather
+than only on the last one.  resizeWindow() then pulls the window back to
+buffer row 0 while the DOS session's content is further down, so
+copyConsoleToRegen() seeds the regen from cmd.exe's banner and the guest
+repaints that.
+
+JPNCON_DEFAULT is JPNCON_LINES25 only, so JPNCON_KEEPMODE is CLEAR by default,
+and a clear bit means NTVDM takes the US behaviour: it keeps the 80x25 buffer
+for the whole shell-out and restores only on the way out.  SET the bit to get
+the old JAPAN behaviour back for comparison.  Fixing the geometry at the cause
+was preferred over offsetting copyConsoleToRegen()'s origin to the window
+position; see the comment at nt_event.c for the full reasoning.
+

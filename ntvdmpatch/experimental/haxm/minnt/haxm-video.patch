@@ -1,22 +1,22 @@
 --- NT4\private\mvdm\softpc.new\base\video\video.c
 +++ nt\private\mvdm\softpc.new\base\video\video.c
-2260a2261,2263
+2273a2274,2276
 > #ifdef HAXM
 > 			if (1
 > #else /* HAXM */
-2264a2268
+2277a2281
 > #endif
-2378a2383,2385
+2391a2396,2398
 > #ifdef HAXM
 > 			if (1
 > #else /* HAXM */
-2382a2390
+2395a2403
 > #endif
-2950a2959,2961
+2963a2972,2974
 > #ifdef HAXM
 > 		  	    if (1
 > #else /* HAXM */
-2954a2966
+2967a2979
 > #endif
 --- NT4\private\mvdm\softpc.new\host\src\nt_graph.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_graph.c

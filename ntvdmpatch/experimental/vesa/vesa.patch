@@ -112,11 +112,11 @@
 < static void do_outb IFN3(int, index,int, ega_reg, byte, value)
 ---
 > GLOBAL void do_outb IFN3(int, index,int, ega_reg, byte, value)
-2342c2347
+2345c2350
 <             #define check_video_func(AH)    (AH < EGA_FUNC_SIZE || (AH == 0x6f && video_adapter == VGA))
 ---
 >             #define check_video_func(AH)    (AH < EGA_FUNC_SIZE || ((AH == 0x6f || AH == 0x4f) && video_adapter == VGA))
-2354a2360,2366
+2357a2363,2369
 > 		else if (getAH() == 0x4f)
 > 		{
 > 			if (getAL() >= 0 && getAL() < 0xb && vbe2_rom())

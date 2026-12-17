@@ -185,17 +185,17 @@
 > #if defined(_X86_) && defined(MONITOR)
 --- NT4\private\mvdm\softpc.new\host\src\nt_fulsc.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_fulsc.c
-2029a2030
+2045a2046
 > 	ResetEvent(hErrorHardwareEvent);
-2040d2040
+2056d2056
 <     ResetEvent(hErrorHardwareEvent);
-2290c2290
+2306c2306
 <     #ifdef i386
 ---
 >     #if defined(i386) && defined(X86GFX)
-3382a3383
+3407a3408
 > #ifdef X86GFX
-3388a3390
+3413a3415
 > #endif
 --- NT4\private\mvdm\softpc.new\host\src\nt_det.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_det.c
@@ -229,7 +229,7 @@
 > #endif
 --- NT4\private\mvdm\softpc.new\base\video\video.c
 +++ nt\private\mvdm\softpc.new\base\video\video.c
-4729c4729
+4746c4746
 <     #ifndef i386   // !!! remeber to change DISP_WIN.SYS since it relies on this.
 ---
 >     #ifndef X86GFX   // !!! remeber to change DISP_WIN.SYS since it relies on this.

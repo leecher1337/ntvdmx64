@@ -405,7 +405,7 @@
 >     return 1;
 > }
 > 
-1654c1699,1709
+1675c1720,1730
 <                 if (get_seq_chain4_mode() && get_chain4_mode())
 ---
 >                 /*

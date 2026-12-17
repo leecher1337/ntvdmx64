@@ -1,0 +1,113 @@
+--- NT4\private\mvdm\softpc.new\host\src\nt_hosts.c
++++ nt\private\mvdm\softpc.new\host\src\nt_hosts.c
+312a313
+> DWORD  dwOutputFileType;
+351c352,363
+<     if(GetFileType(sc.OutputHandle) != FILE_TYPE_CHAR)
+---
+>     /*
+>     ** Only a pipe or a file means our output really goes somewhere else.
+>     ** cmd.exe starts us with a stdout handle that answers FILE_TYPE_UNKNOWN
+>     ** and that GetConsoleMode() rejects too - it is simply unusable, not
+>     ** redirected, and it is replaced with CONOUT$ just below.  Treating that
+>     ** as redirection leaves stdoutRedirected set for the whole of startup, so
+>     ** the console is never fitted to the VDM buffer and the guest paints
+>     ** nothing until something repaints by itself (CLS).
+>     */
+>     dwOutputFileType = GetFileType(sc.OutputHandle);
+> 
+>     if(dwOutputFileType != FILE_TYPE_CHAR)
+353c365,367
+<        stdoutRedirected = TRUE;
+---
+>        if (dwOutputFileType == FILE_TYPE_PIPE ||
+>            dwOutputFileType == FILE_TYPE_DISK)
+>            stdoutRedirected = TRUE;
+--- NT4\private\mvdm\softpc.new\host\src\nt_msscs.c
++++ nt\private\mvdm\softpc.new\host\src\nt_msscs.c
+1123c1123,1157
+<     stdoutRedirected = fIsRedirection;
+---
+>     {
+>         IMPORT VOID resizeWindow(int, int);        /* nt_graph.c */
+>         IMPORT int  now_width, now_height;         /* nt_graph.c */
+>         IMPORT COORD textBufferSize;               /* nt_det.c   */
+>         BOOL fWasRedirection = stdoutRedirected;
+> 
+>         stdoutRedirected = fIsRedirection;
+> 
+>         /*
+>         ** Our output has just become the console's own again.  While the
+>         ** redirection was in force the resize that fits the console inside
+>         ** our VDM buffer was suppressed, and the notification reaches us only
+>         ** after that resize has been attempted - so refit here, or the guest
+>         ** paints nothing once the redirected child is gone.
+>         **
+>         ** Only when the console does not already fit, though.  The console
+>         ** server transfers our VDM buffer only while the screen buffer is no
+>         ** bigger than it, so that is the whole of what we need; refitting
+>         ** unconditionally also undoes a console the user resized on purpose
+>         ** ("mode con lines=50" shells out through a Win32 child, so its
+>         ** notification lands right here and snapped the console back to
+>         ** 80x25).  Leave anything that already fits alone.
+>         */
+>         if (fWasRedirection && !fIsRedirection && sc.ModeType == TEXT)
+>         {
+>             CONSOLE_SCREEN_BUFFER_INFO ci;
+> 
+>             if (!GetConsoleScreenBufferInfo(sc.OutputHandle, &ci) ||
+>                 ci.dwSize.X > textBufferSize.X ||
+>                 ci.dwSize.Y > textBufferSize.Y)
+>             {
+>                 resizeWindow(now_width, now_height);
+>             }
+>         }
+>     }
+--- NT4\private\mvdm\softpc.new\host\src\nt_graph.c
++++ nt\private\mvdm\softpc.new\host\src\nt_graph.c
+1351,1352d1350
+<             CursorPos.X = (SHORT)cursor_x;
+<         CursorPos.Y = (SHORT)cursor_y;
+1354,1359c1352,1369
+<             ** Only if we are the one presenting this console.  cursor_x/y are
+<             ** the emulated cursor in OUR regen, written here as absolute
+<             ** console buffer coordinates.  With our output redirected the guest
+<             ** never draws, so this would drag the real owner's cursor back to
+<             ** the top of the buffer - and its next write then overprints what
+<             ** it already displayed.
+---
+>             ** Do NOT gate this on host_console_hands_off().  cursor_x/y is
+>             ** the position of our own regen, and the text at that position
+>             ** was just painted through the VDM buffer, which is not gated -
+>             ** so whenever this runs we ARE what the user is looking at.
+>             ** stdoutRedirected describes the command last dispatched, not
+>             ** the shell, and for a pipeline such as "mem /c | more" the
+>             ** clearing notification never arrives at all; the flag then stays
+>             ** set while the shell sits at its prompt and every keystroke's
+>             ** cursor advance is dropped - characters appear but the cursor
+>             ** never moves.  The cursor has to follow the text it belongs to.
+>             **
+>             ** cursor_x/y addresses OUR regen though, while
+>             ** SetConsoleCursorPosition() takes an absolute screen-buffer
+>             ** coordinate; the two coincide only while the window sits at
+>             ** buffer origin.  Offset by the window origin, so that dropping
+>             ** the gate cannot land the cursor in the middle of a page some
+>             ** child has scrolled.  With the window at the top - the usual
+>             ** case - this changes nothing.
+1361,1362c1371,1383
+<             if (!host_console_hands_off())
+<                 SetConsoleCursorPosition(sc.OutputHandle,CursorPos);
+---
+>             {
+>                 CONSOLE_SCREEN_BUFFER_INFO ci;
+>                 SHORT ox = 0, oy = 0;
+> 
+>                 if (GetConsoleScreenBufferInfo(sc.OutputHandle, &ci))
+>                 {
+>                     ox = ci.srWindow.Left;
+>                     oy = ci.srWindow.Top;
+>                 }
+>                 CursorPos.X = (SHORT)(cursor_x + ox);
+>                 CursorPos.Y = (SHORT)(cursor_y + oy);
+>             }
+>             SetConsoleCursorPosition(sc.OutputHandle,CursorPos);
