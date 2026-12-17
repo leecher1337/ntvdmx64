@@ -290,7 +290,7 @@
 > GLOBAL IU32 VesaLfbSize = 0;
 > GLOBAL int  VesaLfbEnabled = 1;  /* NTVDM_VESA_LFB=0 turns the LFB off */
 > 
-600c610,627
+604c614,631
 <         sas_init(vdmMemorySize*ONEKB);
 ---
 >         /*
@@ -311,7 +311,7 @@
 >         VesaLfbSize = VesaLfbEnabled ? VESA_LFB_RESERVE : 0;
 > 
 >         sas_init(vdmMemorySize*ONEKB + VesaLfbSize);
-699a727,770
+703a731,774
 > }
 > 
 > GLOBAL void VesaLfbTrace IFN3(char *, what, IU32, a, IU32, b)

@@ -139,11 +139,19 @@
 +++ nt\private\mvdm\softpc.new\host\src\nt_mem.c
 44a45
 > #include "nt_vddcap.h"
-255c256
+115a117,119
+> LOCAL IBOOL              intelMemIsView = FALSE;
+>                                         /* intelMem is a mapped section view,
+>                                            see x86_sas_init_mirror() */
+123a128,130
+> LOCAL IBOOL decommitIntelMem IPT2(
+>     IHP, address,
+>     IU32, size);
+255c262
 < 		/* Mapping to address 0 seems to have failed in the loader, 
 ---
 > 		/* Mapping to address 0 seems to have failed in the loader,
-262a264,272
+262a270,278
 > 		 *
 > 		 * UPDATE: that's still true for VDD *correctness* -- nt_vddcap.c's
 > 		 * capture-and-emulate mechanism is what actually makes those VDDs
@@ -153,7 +161,7 @@
 > 		 * trip; with it, that whole (overwhelmingly common) range becomes
 > 		 * ordinary, natively-mapped memory with no VEH involvement at
 > 		 * all. See x86_sas_init_mirror() below.
-270a281,396
+270a287,402
 > 
 > /*
 >  * x86_sas_init_mirror
@@ -270,12 +278,12 @@
 > 	 * process terminates. */
 > 	return base;
 > }
-346a473,495
+346a479,482
 >         /* vddmem0 got the real thing: guest linear 0 really is host VA 0,
 >          * so raw VDD pointer arithmetic already works natively.  Tell
 >          * nt_vddcap.c to stay dormant -- see vdd_capture_init(). */
 >         VddZeroPageActive = TRUE;
->     }
+347a484,504
 > #ifndef HAXM
 >     else if ((ret = x86_sas_init_mirror(MaxIntelMemorySize)))
 >     {
@@ -294,8 +302,75 @@
 >                             (IU32) ~PAGE_MASK;
 >         sas_connect_memory(0, initialCommitSize - 1, SAS_RAM);
 >         intelMem = ret;
-347a497
+>         intelMemIsView = TRUE;
+>     }
 > #endif	/* !HAXM */
+434c591,594
+<     VirtualFree (intelMem, 0, MEM_RELEASE);
+---
+>     if (intelMemIsView)
+>         UnmapViewOfFile (intelMem);
+>     else
+>         VirtualFree (intelMem, 0, MEM_RELEASE);
+668,671c828
+< #ifndef HAXM	// BUGBUG: Decommitting memory leads to wrong memory references on next use, need to fix this!
+< 	if (!VirtualFree((LPVOID) (intelMem + INTELAddress),
+< 			 (DWORD) Size,
+<                          (DWORD) MEM_DECOMMIT))
+---
+> 	if (!decommitIntelMem(intelMem + INTELAddress, Size))
+678d834
+< #endif
+757d912
+< #ifndef HAXM	// BUGBUG: Decommitting memory leads to wrong memory references on next use, need to fix this!
+760,762c915
+<         if (!VirtualFree((LPVOID) decommitAddr,
+<                          (DWORD) decommitSize,
+<                          (DWORD) MEM_DECOMMIT))
+---
+>         if (!decommitIntelMem(decommitAddr, decommitSize))
+769d921
+< #endif
+1030,1032c1182
+<                     (void) VirtualFree((LPVOID) commitAddr,
+<                                     (DWORD) commitSize,
+<                                     (DWORD) MEM_DECOMMIT);
+---
+>                     (void) decommitIntelMem(commitAddr, commitSize);
+1205a1356,1388
+> 
+> /*
+> ============================== decommitIntelMem ================================
+> PURPOSE:
+>         Decommit pages of the intel address space, if they can be decommitted.
+>         If they can't, they just stay committed until their next use, which is
+>         harmless: committing them again is a no-op. It must not count as an
+>         error, otherwise the caller would never free the chunk.
+> INPUT:
+>         address     - host address of the first page.
+>         size        - size in bytes.
+> OUTPUT:
+>         return val  - FALSE if decommitting failed.
+> ================================================================================
+>  */
+> LOCAL IBOOL decommitIntelMem IFN2(IHP, address, IU32, size)
+> {
+> #ifdef HAXM
+>     /* Must not be decommitted: HAXM locks the pages on first use and keeps
+>      * using these until the VM gets destroyed, sas_disconnect_memory() doesn't
+>      * unlock them. Committing the memory again would give us new pages, so
+>      * guest and NTVDM would see different memory at the same address. */
+>     return(TRUE);
+> #else
+>     /* MEM_DECOMMIT only works on VirtualAlloc'ed memory, not on a view. */
+>     if (intelMemIsView)
+>         return(TRUE);
+> 
+>     return(VirtualFree((LPVOID) address,
+>                        (DWORD) size,
+>                        (DWORD) MEM_DECOMMIT) ? TRUE : FALSE);
+> #endif
+> }
 --- NT4\private\mvdm\softpc.new\host\src\sources.inc
 +++ nt\private\mvdm\softpc.new\host\src\sources.inc
 87a88

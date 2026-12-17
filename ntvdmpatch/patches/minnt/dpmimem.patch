@@ -22,10 +22,10 @@
 < #define DPMI_DEFAULT_MEMORY_SIZE_FOR_DOS 8*1024
 ---
 > #define DPMI_DEFAULT_MEMORY_SIZE_FOR_DOS 16*1024
-207a209,211
-> 
+208a210,212
 > 	// get app specific DPMI size
 > 	DPMIMemSize = pfdata.dpmides;
+> 
 548c552,557
 <             dpmiMemorySize = DPMI_DEFAULT_MEMORY_SIZE_FOR_DOS;
 ---
@@ -35,3 +35,34 @@
 >                 if (!pch || !(dpmiMemorySize = atol(pch)))
 >                     dpmiMemorySize = DPMI_DEFAULT_MEMORY_SIZE_FOR_DOS;
 >             } else  dpmiMemorySize = DPMIMemSize;
+582a592,595
+> 
+>          // Whole pages only, otherwise DPMI reports a largest free block
+>          // that can't be allocated, as allocations are rounded up to 4K.
+>          vdmMemorySize = (vdmMemorySize + 3) & ~3;
+--- NT4\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
++++ nt\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
+544a545,549
+> /* TRUE if the access is not completely inside M. Must not refuse the last
+>  * bytes of M, they are ordinary RAM and the write side (phy_w*) accepts them. */
+> #define BEYOND_M(addr, size) \
+> 	((addr) >= Length_of_M_area || (size) > Length_of_M_area - (addr))
+> 
+571c576
+< 	if ((addr + typeSize + 1) >= Length_of_M_area) return handle_junk();
+---
+> 	if (BEYOND_M(addr, typeSize)) return handle_junk();
+649c654
+< 	if ((addr + sizeof(IU8) + 1) >= Length_of_M_area) return handle_junk();
+---
+> 	if (BEYOND_M(addr, sizeof(IU8))) return handle_junk();
+687c692
+< 	if ((addr + sizeof(IU16) + 1) >= Length_of_M_area) return handle_junk();
+---
+> 	if (BEYOND_M(addr, sizeof(IU16))) return handle_junk();
+--- NT4\private\mvdm\softpc.new\host\src\nt_mem.c
++++ nt\private\mvdm\softpc.new\host\src\nt_mem.c
+884c884
+<         totalFree += NewSize - oldSize;
+---
+>         totalFree += oldSize - NewSize;

@@ -152,28 +152,27 @@
 >     return(ret);
 1199a1341
 >     return(TRUE);
-
 --- NT4\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
 +++ nt\private\mvdm\softpc.new\base\ccpu386\ccpusas4.c
 402a403
 > 	Start_of_M_area = (IU8*)((ULONG)Start_of_M_area & ~1);
-805a807
+810a812
 > 			if (Start_of_M_area == 0) memcpy(getPtrToPhysAddrByte(dest), src, length);
-1002a1005
+1007a1010
 > 			if (Start_of_M_area == 0) (*(IU8 *) c_GetPhyAdd(addr)) = val;
-1060a1064
+1065a1069
 > 			if (Start_of_M_area == 0) write_word(addr, val);
-1115a1120
+1120a1125
 > 			if (Start_of_M_area == 0) (*(IU32 *) getPtrToPhysAddrByte(addr)) = val;
-1599a1605
+1604a1610
 > 			if (Start_of_M_area == 0) memset(getPtrToPhysAddrByte(dest), val, len);
-1662a1669,1673
+1667a1674,1678
 > 			if (Start_of_M_area == 0) 
 > 			{
 > 				for (i=0, dst=(IU16*)getPtrToPhysAddrByte(dest); i<len; i++)
 > 					dst[i] = val;
 > 			}
-1736a1748,1752
+1741a1753,1757
 > 			if (Start_of_M_area == 0) 
 > 			{
 > 				for (i=0, dst=(IU32*)getPtrToPhysAddrByte(dest); i<len; i++)
