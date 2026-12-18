@@ -2220,6 +2220,85 @@
 <             LOGDEBUG(12, ("\nWOW: DeleteParamMap called refCount > 0 Node@%x\n", (DWORD)lpn));
 ---
 >             LOGDEBUG(12, ("\nWOW: DeleteParamMap called refCount %d > 0 Node@%x\n", lpn->dwRefCount, (DWORD)lpn));
+--- NT4\private\mvdm\wow32\wshell.c
++++ nt\private\mvdm\wow32\wshell.c
+1421a1422,1491
+> #ifdef W10
+> //
+> // ExtractIconEx (SHELL.40) was new in Windows 95 and never got a thunk.
+> // 16-bit programs use it to get the large and small icons of a file.
+> //
+> // UINT ExtractIconEx(LPCSTR lpszFile, int nIconIndex,
+> //                    HICON FAR *phiconLarge, HICON FAR *phiconSmall,
+> //                    UINT nIcons);
+> //
+> // With nIconIndex -1 and no arrays it returns the number of icons in the
+> // file, otherwise the number of icons it extracted.
+> //
+> ULONG FASTCALL WS32ExtractIconEx (PVDMFRAME pFrame)
+> {
+>     ULONG ul = 0;
+>     register PEXTRACTICONEX16 parg16;
+>     PSZ psz;
+>     UINT nIcons, i;
+>     HICON *phLarge = NULL, *phSmall = NULL;
+>     PWORD16 pw16;
+> 
+>     GETARGPTR(pFrame, sizeof(EXTRACTICONEX16), parg16);
+>     GETPSZPTR(parg16->lpszExeFileName, psz);
+> 
+>     nIcons = (UINT)(WORD)parg16->nIcons;
+>     if (nIcons) {
+>         if (FETCHDWORD(parg16->phiconLarge) &&
+>             !(phLarge = (HICON *)malloc_w(nIcons * sizeof(HICON)))) {
+>             goto Cleanup;
+>         }
+>         if (FETCHDWORD(parg16->phiconSmall) &&
+>             !(phSmall = (HICON *)malloc_w(nIcons * sizeof(HICON)))) {
+>             goto Cleanup;
+>         }
+>         for (i = 0; i < nIcons; i++) {
+>             if (phLarge) phLarge[i] = NULL;
+>             if (phSmall) phSmall[i] = NULL;
+>         }
+>     }
+> 
+>     ul = ExtractIconExA(psz, (INT)parg16->nIconIndex, phLarge, phSmall,
+>                         (phLarge || phSmall) ? nIcons : 0);
+> 
+>     if (phLarge) {
+>         GETVDMPTR(parg16->phiconLarge, nIcons * sizeof(WORD), pw16);
+>         for (i = 0; i < nIcons; i++) {
+>             STOREWORD(pw16[i], phLarge[i] ? GETHICON16(phLarge[i]) : 0);
+>         }
+>         FLUSHVDMPTR(parg16->phiconLarge, nIcons * sizeof(WORD), pw16);
+>         FREEVDMPTR(pw16);
+>     }
+>     if (phSmall) {
+>         GETVDMPTR(parg16->phiconSmall, nIcons * sizeof(WORD), pw16);
+>         for (i = 0; i < nIcons; i++) {
+>             STOREWORD(pw16[i], phSmall[i] ? GETHICON16(phSmall[i]) : 0);
+>         }
+>         FLUSHVDMPTR(parg16->phiconSmall, nIcons * sizeof(WORD), pw16);
+>         FREEVDMPTR(pw16);
+>     }
+> 
+> Cleanup:
+>     if (phLarge) free_w(phLarge);
+>     if (phSmall) free_w(phSmall);
+>     FREEPSZPTR(psz);
+>     FREEARGPTR(parg16);
+>     RETURN(ul);
+> }
+> #endif
+> 
+> 
+--- NT4\private\mvdm\wow32\wshell.h
++++ nt\private\mvdm\wow32\wshell.h
+37a38,40
+> #ifdef W10
+> ULONG FASTCALL WS32ExtractIconEx (PVDMFRAME pFrame);
+> #endif
 --- NT4\private\mvdm\wow32\wshimdb.c
 +++ nt\private\mvdm\wow32\wshimdb.c
 500c500,506
@@ -2234,6 +2313,14 @@
 >             Status = ZwAllocateVirtualMemory(NtCurrentProcess(),
 505a512
 >         }
+--- NT4\private\mvdm\wow32\wshtbl2.h
++++ nt\private\mvdm\wow32\wshtbl2.h
+61a62,64
+> #ifdef W10
+>     {W32FUN(WS32ExtractIconEx,         "ExtractIconEx",       MOD_SHELL,  sizeof(EXTRACTICONEX16))},
+> #else
+62a66
+> #endif
 --- NT4\private\mvdm\wow32\wuclass.c
 +++ nt\private\mvdm\wow32\wuclass.c
 17a18,21
