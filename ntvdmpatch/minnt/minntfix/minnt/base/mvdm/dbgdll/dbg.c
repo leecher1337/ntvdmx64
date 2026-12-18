@@ -155,6 +155,12 @@ typedef NDFRAME16 UNALIGNED *PNDFRAME16;
 
 BOOL  fDebugged = FALSE;
 
+// Set by yoda (mvdm\softpc.new\host\src\vdmexts.c) while it handles the
+// VDM debug events in-process. yoda stops on the events itself, and the
+// temporary INT 3 breakpoints below don't get back to us on CCPU, the guest
+// would just run into them. So don't set any then.
+BOOL  VdmDbgYodaEvents = FALSE;
+
 VOID DbgAttach(void);
 void DbgGetContext();
 void FlushVdmBreakPoints();
@@ -564,6 +570,9 @@ void DbgSetTemporaryBP(
 ) {
   PBYTE pInstr;
 
+  if ( VdmDbgYodaEvents )
+    return;
+
   if ( VdmBreakPoints[0].Flags & VDMBP_SET )
   {
     pInstr = (PBYTE)VdmMapFlat(
@@ -581,7 +590,8 @@ void DbgSetTemporaryBP(
   {
     VdmBreakPoints[0].Seg = wSeg;
     VdmBreakPoints[0].Offset = wOffset;
-    VdmBreakPoints[0].Flags = (fProtectedMode?VDMBP_V86:0) | VDMBP_SET | VDMBP_ENABLED;
+    // VDMBP_V86 marks a real/V86 mode address, see xxxDbgBPInt()
+    VdmBreakPoints[0].Flags = (fProtectedMode?0:VDMBP_V86) | VDMBP_SET | VDMBP_ENABLED;
     VdmBreakPoints[0].Opcode = *pInstr;
     *pInstr = 0xCCu;
   }
@@ -921,7 +931,7 @@ BOOL DbgDllStart(
         fResult = SendVDMEvent( DBG_DLLSTART );
 
         if (VdmDbgTraceFlags & VDMDBG_BREAK_LOADDLL)
-            DbgSetTemporaryBP(pNDFrame->wIP, pNDFrame->wAX, ISPESET);
+            DbgSetTemporaryBP(pNDFrame->wCS, pNDFrame->wIP, ISPESET);
     }
 
     return( fResult );

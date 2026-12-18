@@ -1,0 +1,49 @@
+--- NT4\private\mvdm\dbg\dbg.c
++++ nt\private\mvdm\dbg\dbg.c
+58a59,66
+> //
+> // yoda handles the VDM debug events in-process (mvdm\softpc.new\host\src\
+> // vdmexts.c). Both are defined there in every flavour, so they are not under
+> // #ifdef YODA here.
+> //
+> extern BOOL bYodaVdmEvents;
+> extern BOOL YodaDosAppStart(WORD wCS, WORD wIP);
+> 
+215,216c223,234
+<     if (pfnDbgIsDebuggee) {
+<         return (*pfnDbgIsDebuggee)();
+---
+>     if (pfnDbgIsDebuggee && (*pfnDbgIsDebuggee)()) {
+>         return TRUE;
+>     }
+>     //
+>     // yoda gets the VDM debug events in-process, so say we are debugged
+>     // for it too. Otherwise wow32!IsDebuggerAttached() never sets DW_DEBUG
+>     // in the 16-bit kernel's DebugWOW, no BOP_DEBUGGER notification is
+>     // sent and DBG_DLLSTART/DBG_TASKSTART (.sxe ld, .sxe cw) never reach
+>     // yoda.
+>     //
+>     if (bYodaVdmEvents) {
+>         return TRUE;
+243a262,269
+>     //
+>     // .sxe cd: ntvdmd.dll would put an INT 3 on the entry point, but in
+>     // real mode that INT 3 goes through the IVT and never gets back to
+>     // ntvdmd or yoda. yoda sets its own breakpoint there instead.
+>     //
+>     if (bYodaVdmEvents && YodaDosAppStart(wCS, wIP)) {
+>         return;
+>     }
+--- NT4\private\mvdm\softpc.new\base\debug\yoda.c
++++ nt\private\mvdm\softpc.new\base\debug\yoda.c
+3079a3080,3089
+> /* Stop in yoda before the instruction at cs:ip gets executed, once.
+>  * Used for .sxe cd (break on DOS task start), see YodaDosAppStart() in
+>  * host\src\vdmexts.c.
+>  */
+> GLOBAL void yoda_break_at IFN2(IU16, cs, LIN_ADDR, ip)
+> {
+> 	set_inst_break(cs, ip, 1, 1, 1);
+> 	(void)go_slow();
+> }
+> 

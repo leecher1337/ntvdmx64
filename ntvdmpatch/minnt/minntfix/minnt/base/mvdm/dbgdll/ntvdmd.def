@@ -23,6 +23,7 @@ EXPORTS
     DbgWowhExeHead          DATA
     bWantsNtsdPrompt        DATA
     VdmDbgTraceFlags        DATA
+    VdmDbgYodaEvents        DATA
     DbgTimerMode            DATA
     DbgTimerInitialized     DATA
     VdmDbgEFLAGS            DATA

@@ -2,11 +2,11 @@
 +++ nt\private\mvdm\softpc.new\base\debug\yoda.c
 2752a2753
 > 	 {"int_call",	INT_CALL_VERBOSE,	&sub_io_verbose,	0},
-4650a4652,4654
+4660a4662,4664
 > 	IBOOL	hasRange;	/* if TRUE, only break when the written/read */
 > 	IU32	rangeLo;	/* value falls in [rangeLo, rangeHi] (blwdr).  */
 > 	IU32	rangeHi;	/* Lets you watch one slot for a bad value.    */
-4652a4657,4663
+4662a4667,4673
 > /* Pending value-range, consumed by the next add_debug_breakpoint().  Set by
 >  * do_blwdr so we don't have to thread extra params through the 6 plain
 >  * blr/blw commands. */
@@ -14,15 +14,15 @@
 > static IU32	s_dbpRangeLo  = 0;
 > static IU32	s_dbpRangeHi  = 0xFFFFFFFF;
 > 
-4667a4679
+4677a4689
 > 			IU32 curVal;
-4670,4671c4682,4683
+4680,4681c4692,4693
 < 				fprintf (trace_file, "#   Access  LinAddr\n");
 < 				fprintf (trace_file, "-------------------\n");
 ---
 > 				fprintf (trace_file, "#   Access  LinAddr     Value\n");
 > 				fprintf (trace_file, "-----------------------------\n");
-4674c4686,4691
+4684c4696,4701
 < 			fprintf (trace_file, "%d:  %s %s 0x%08x  %s\n", i,
 ---
 > 			curVal = (dataBreakpoint[i].dataSz == 2)
@@ -31,17 +31,17 @@
 > 			       ? ((IU32) sas_w_at  (dataBreakpoint[i].linAddr) & 0xFF)
 > 			       :         sas_dw_at (dataBreakpoint[i].linAddr);
 > 			fprintf (trace_file, "%d:  %s %s 0x%08x  =0x%08x %s\n", i,
-4677c4694
+4687c4704
 < 				dataBreakpoint[i].linAddr,
 ---
 > 				dataBreakpoint[i].linAddr, curVal,
-4697c4714,4716
+4707c4724,4726
 < 	fprintf (trace_file, "data_debug_exception occurred... debug status reg = 0x%08x\n", getDREG6());
 ---
 > 	IU32	dr6 = getDREG6();
 > 	IU32	i;
 > 	IBOOL	doBreak = FALSE;
-4699c4718,4740
+4709c4728,4750
 < 	printDataBreakPoints (getDREG6());
 ---
 > 	/* Decide whether to actually stop.  A plain data BP always stops; a
@@ -67,11 +67,11 @@
 > 				doBreak = TRUE;
 > 		}
 > 	}
-4701c4742
+4711c4752
 < 	moveToDebugRegister (6, getDREG6()&(~0xF));
 ---
 > 	moveToDebugRegister (6, dr6 & (~0xF));	/* ack the hit bits */
-4703c4744,4785
+4713c4754,4795
 < 	force_yoda();
 ---
 > 	if (doBreak)
@@ -116,7 +116,7 @@
 > 	if (ip != 0)
 > 		return (IU32) eff_addr ((IU16)cs, ip);
 > 	return (IU32) cs;
-4715c4797,4802
+4725c4807,4812
 < 	for (i=0; i<N_DATA_BREAKPOINTS; i++)
 ---
 > 	/* Allocate data-BP slots from the top (DR3 first).  On the WHP backend
@@ -125,12 +125,12 @@
 > 	 * data watchpoint placed there survives single-stepping.  (Slot order
 > 	 * is irrelevant to the CCPU/EDL software path.) */
 > 	for (i = N_DATA_BREAKPOINTS; i-- > 0; )
-4722a4810,4813
+4732a4820,4823
 > 			dataBreakpoint[i].hasRange = s_dbpHasRange;
 > 			dataBreakpoint[i].rangeLo  = s_dbpRangeLo;
 > 			dataBreakpoint[i].rangeHi  = s_dbpRangeHi;
 > 			s_dbpHasRange = FALSE;   /* consume (one-shot per add) */
-4733a4825,4831
+4743a4835,4841
 > 			/* DR7.LE|GE (bits 8,9) = exact-match enable.  Data
 > 			 * breakpoints need this to trap reliably -- without it the
 > 			 * #DB is inexact and may not fire (that's why blwd only
@@ -138,49 +138,49 @@
 > 			 * don't need it, which is why those always worked. */
 > 			debugControl |= 0x300;
 > 
-4740a4839
+4750a4849
 > 	s_dbpHasRange = FALSE;   /* consume even if no slot was free */
-4774c4873
+4784c4883
 < 	UNUSED(com); UNUSED(str); UNUSED(ip); UNUSED(len); UNUSED(stop);
 ---
 > 	UNUSED(com); UNUSED(str); UNUSED(len); UNUSED(stop);
-4776c4875
+4786c4885
 < 	add_debug_breakpoint (FALSE, 1, cs);
 ---
 > 	add_debug_breakpoint (FALSE, 1, dbp_linaddr(cs, ip));
-4783c4882
+4793c4892
 < 	UNUSED(com); UNUSED(str); UNUSED(ip); UNUSED(len); UNUSED(stop);
 ---
 > 	UNUSED(com); UNUSED(str); UNUSED(len); UNUSED(stop);
-4785c4884
+4795c4894
 < 	add_debug_breakpoint (FALSE, 2, cs);
 ---
 > 	add_debug_breakpoint (FALSE, 2, dbp_linaddr(cs, ip));
-4792c4891
+4802c4901
 < 	UNUSED(com); UNUSED(str); UNUSED(ip); UNUSED(len); UNUSED(stop);
 ---
 > 	UNUSED(com); UNUSED(str); UNUSED(len); UNUSED(stop);
-4794c4893
+4804c4903
 < 	add_debug_breakpoint (FALSE, 4, cs);
 ---
 > 	add_debug_breakpoint (FALSE, 4, dbp_linaddr(cs, ip));
-4801c4900
+4811c4910
 < 	UNUSED(com); UNUSED(str); UNUSED(ip); UNUSED(len); UNUSED(stop);
 ---
 > 	UNUSED(com); UNUSED(str); UNUSED(len); UNUSED(stop);
-4803c4902
+4813c4912
 < 	add_debug_breakpoint (TRUE, 1, cs);
 ---
 > 	add_debug_breakpoint (TRUE, 1, dbp_linaddr(cs, ip));
-4810c4909
+4820c4919
 < 	UNUSED(com); UNUSED(str); UNUSED(ip); UNUSED(len); UNUSED(stop);
 ---
 > 	UNUSED(com); UNUSED(str); UNUSED(len); UNUSED(stop);
-4812c4911
+4822c4921
 < 	add_debug_breakpoint (TRUE, 2, cs);
 ---
 > 	add_debug_breakpoint (TRUE, 2, dbp_linaddr(cs, ip));
-4819c4918,4959
+4829c4928,4969
 < 	UNUSED(com); UNUSED(str); UNUSED(ip); UNUSED(len); UNUSED(stop);
 ---
 > 	UNUSED(com); UNUSED(str); UNUSED(len); UNUSED(stop);
@@ -225,7 +225,7 @@
 > {
 > 	char	*tok;
 > 	IU32	lo = 0, hi = 0xFFFFFFFF;
-4821c4961,4973
+4831c4971,4983
 < 	add_debug_breakpoint (TRUE, 4, cs);
 ---
 > 	UNUSED(com); UNUSED(len); UNUSED(stop);
@@ -241,10 +241,10 @@
 > 	s_dbpRangeLo  = lo;
 > 	s_dbpRangeHi  = hi;
 > 	add_debug_breakpoint (TRUE, 2, dbp_linaddr(cs, ip));
-5065a5218,5219
+5075a5228,5229
 > { "blwdr", 	do_blwdr,		FALSE, "<addr> <lo> <hi>", "Break on lin write dword in value range" },
 > { "blwwr", 	do_blwwr,		FALSE, "<addr> <lo> <hi>", "Break on lin write word in value range (use when addr not dword-aligned)" },
-7671a7826,7873
+7681a7836,7883
 > 	}
 >     }
 > 

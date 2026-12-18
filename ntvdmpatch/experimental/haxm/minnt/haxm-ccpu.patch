@@ -42,21 +42,21 @@
 > #endif /* NTVDM */
 --- NT4\private\mvdm\softpc.new\base\debug\yoda.c
 +++ nt\private\mvdm\softpc.new\base\debug\yoda.c
-4167a4168,4170
+4177a4178,4180
 > #ifdef HAXM
 > 	return sas_hw_at(addr);
 > #else
-4168a4172
+4178a4182
 > #endif
-5402c5406
+5412c5416
 < #ifdef CPU_40_STYLE
 ---
 > #if defined(CPU_40_STYLE) && !defined(HAXM)
-5622c5626
+5632c5636
 < #ifdef CPU_40_STYLE
 ---
 > #if defined(CPU_40_STYLE) && !defined(HAXM)
-6402c6406
+6412c6416
 < #ifndef	CCPU
 ---
 > #if !defined(CCPU) && !defined(HAXM)

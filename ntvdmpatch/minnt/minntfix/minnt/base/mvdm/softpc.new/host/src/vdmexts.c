@@ -15,6 +15,12 @@
 #include "insignia.h"
 #include "host_def.h"
 
+/* TRUE while yoda itself handles the VDM debug events in-process. Read by
+ * DbgIsDebuggee() and DbgDosAppStart() in mvdm\dbg\dbg.c. Defined outside
+ * of #ifdef YODA, as dbg.c references it in every flavour.
+ */
+BOOL bYodaVdmEvents = FALSE;
+
 #ifdef YODA
 #include "xt.h"
 #define CPU_PRIVATE
@@ -765,22 +771,76 @@ PVOID
 SetYodaVDMEventHandler(BOOL fEnable)
 {
     static PVOID pExceptionHandler = NULL;
+    PVOID pOldHandler = pExceptionHandler;
     
     if (fEnable) {
         if (!pExceptionHandler)
             pExceptionHandler = AddVectoredExceptionHandler(TRUE, VdmDebugExceptionHandler);
-        if (!bDbgDebuggerLoaded)
-        {
-            VdmDbgAttach();
-            DBGNotifyDebugged(TRUE);
+
+        /* Catching STATUS_VDM_EVENT in-process is only half of it: the
+         * 16-bit kernel sends the BOP_DEBUGGER notifications (DBG_DLLSTART,
+         * DBG_TASKSTART, segment loads) only while DebugWOW has DW_DEBUG set,
+         * and wow32!IsDebuggerAttached() sets that only for a real debug port
+         * or when DbgIsDebuggee() says so. Both used to depend on
+         * !bDbgDebuggerLoaded, in opposite ways, so the handler and DW_DEBUG
+         * were never set up together and .sxe ld / .sxe cw could not fire.
+         * Only once: this runs on every . command, and VdmDbgAttach() calls
+         * ntvdmd's xxxDbgInit(), which resets VdmDbgTraceFlags and so would
+         * clear what .sxe has set.
+         */
+        if (!bYodaVdmEvents) {
+            bYodaVdmEvents = TRUE;
+            if (!bDbgDebuggerLoaded)
+                VdmDbgAttach();         /* no-op without ntvdmd.dll */
+            DBGNotifyDebugged(TRUE);    /* ditto */
         }
     } else {
+        bYodaVdmEvents = FALSE;
         if (pExceptionHandler) {
             if (RemoveVectoredExceptionHandler(pExceptionHandler)) pExceptionHandler = NULL;
         }
     }
-    printf ("YODA debug event handler %s\n", pExceptionHandler?"installed":"uninstalled");
+
+    /* Tell ntvdmd.dll not to put temporary INT 3 breakpoints on DLL and task
+     * entry points (.sxe ld / .sxe cw) while yoda handles the events: yoda
+     * already stops on the event, and on CCPU these INT 3s never get back to
+     * ntvdmd, so the guest would fault on them.
+     */
+    {
+        HMODULE hDbg = GetModuleHandle("NTVDMD.DLL");
+        BOOL *pYodaEvents = hDbg ? (BOOL *)GetProcAddress(hDbg, "VdmDbgYodaEvents") : NULL;
+
+        if (pYodaEvents)
+            *pYodaEvents = bYodaVdmEvents;
+    }
+    if (pExceptionHandler != pOldHandler)
+        printf ("YODA debug event handler %s\n", pExceptionHandler?"installed":"uninstalled");
     return pExceptionHandler;
+}
+
+extern void yoda_break_at IPT2(IU16, cs, LIN_ADDR, ip);    /* base\debug\yoda.c */
+
+/* .sxe cd: called by DbgDosAppStart() (mvdm\dbg\dbg.c) with the entry point
+ * of a DOS program that is about to start. If "break on create DOS task" is
+ * enabled, stop in yoda on the program's first instruction.
+ * Returns TRUE if yoda took care of it, so ntvdmd.dll doesn't put its own
+ * INT 3 there: in real mode that one never reaches ntvdmd or yoda.
+ */
+BOOL
+YodaDosAppStart(WORD wCS, WORD wIP)
+{
+    ULONG *pFlags;
+
+    /* Same lookup as .sxe / .cxe do it, see vdmexts\reflect.c */
+    pFlags = (ULONG *)GetExpressionRoutine("ntvdmd!VdmDbgTraceFlags");
+    if (!pFlags)
+        pFlags = (ULONG *)GetExpressionRoutine("ntvdm!InitialVdmDbgFlags");
+    if (!pFlags || !(*pFlags & VDMDBG_BREAK_DOSTASK))
+        return FALSE;
+
+    dprintf("%s: VDM Start DOS task, entry %04x:%04x\n", DebuggerName, wCS, wIP);
+    yoda_break_at(wCS, (LIN_ADDR)wIP);
+    return TRUE;
 }
 
 static VOID dfprintf( char *lpszFormatStr, ... )
@@ -838,11 +898,13 @@ BOOL VdmExtCommand(char *pname, char *args)
         trace_install_hook(trace_hook);
     }
 
-    if (!bDbgDebuggerLoaded)
-    {
-        if (!GetModuleHandle("NTVDMD.DLL")) DBGInit ();
-        if (!bDbgDebuggerLoaded) SetYodaVDMEventHandler(TRUE);
+    if (!bDbgDebuggerLoaded && !GetModuleHandle("NTVDMD.DLL")) {
+        DBGInit ();
     }
+    /* Also needed if ntvdmd.dll did load: nothing else installs the
+     * in-process event handler. Can be called repeatedly.
+     */
+    SetYodaVDMEventHandler(TRUE);
 
     if (!fSymInitialized)
     {
@@ -889,5 +951,11 @@ PVOID
 SetYodaVDMEventHandler(BOOL fEnable)
 {
   return NULL;
+}
+
+BOOL
+YodaDosAppStart(WORD wCS, WORD wIP)
+{
+  return FALSE;
 }
 #endif /* YODA */

@@ -216,6 +216,13 @@ wow16.patch         - Updates the old WOW16 code that we have to a version that
 wow32.patch         - Hack WOW32 to be runnable on x64 Windows Versions without
                       proper scheduler support.
 yoda.patch          - Fixes a few compilation problems of Yoda on i386 with CCPU
+yodadbg.patch       - Makes yoda stop on vdmexts' break events (.sxe ld, .sxe cw,
+                      .sxe cd). The 16-bit kernel only sends its debug
+                      notifications while DebugWOW has DW_DEBUG set, which wow32
+                      only did with ntvdmd.dll as debugger. For .sxe cd yoda sets
+                      its own breakpoint on the DOS program's entry point, as
+                      ntvdmd's INT 3 there never reaches yoda in real mode.
+                      Goes together with minntfix ...\host\src\vdmexts.c
 yodaext.patch       - Extends yoda with some new functionality:
                       1) int_call tracing so that every INT call can be logged
                       2) Also show values on data breakpoints
