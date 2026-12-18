@@ -2241,7 +2241,7 @@
 > #include "wu32compat.h"
 > #endif
 > 
-22a27,359
+22a27,395
 > #ifdef W10
 > //
 > // gidWNDPROC16 / gidDLGPROC16 / gidDLGFLAG16 used to be stashed via real
@@ -2326,6 +2326,7 @@
 > 	for (n = 0; n < WOW16SHADOW_SIZE; n++, i = (i + 1) & (WOW16SHADOW_SIZE - 1)) {
 > 		if (s_aWow16Shadow[i].fLive) {
 > 			if (s_aWow16Shadow[i].atom == atom && WOW16KEY(s_aWow16Shadow[i].hwnd) == WOW16KEY(hwnd)) {
+> 				s_aWow16Shadow[i].hwnd = hwnd;   // see GetWow16ShadowForDispatch
 > 				s_aWow16Shadow[i].data = data;
 > 				return;
 > 			}
@@ -2389,6 +2390,59 @@
 > 	}
 > }
 > 
+> //
+> // A bare 16-bit handle widened by HWND32() has a high word of 0 or 0xFFFF;
+> // a real HWND carries USER's reuse counter there instead.
+> //
+> #define WOW16_ISFULLHWND(hwnd) (HIWORD((ULONG_PTR)(hwnd)) != 0 && HIWORD((ULONG_PTR)(hwnd)) != 0xFFFF)
+> 
+> //
+> // GetWow16Shadow for W32Win16WndDispProc, which is handed the real, full
+> // HWND. The table is keyed by the low word only, which USER reuses once a
+> // window is gone, and the WM_NCDESTROY removal is missed when a window is
+> // torn down with its owning task/thread (e.g. the user force-closes an
+> // app). A stale entry must then not be used for a later window that gets
+> // the same low word: a reused CLIPBOARDWNDCLASS handle made a later
+> // APPROACH "MgrLTS05" window dispatch to the clipboard wndproc, which never
+> // binds MgrLTS05's per-window context -> APPROACH GP-faults on teardown.
+> //
+> // USER changes the high word of a handle when it reuses its slot, so an
+> // entry that was stored under a different full HWND is stale: drop it, so
+> // the caller looks up the per-class wndproc again. An entry stored under a
+> // bare 16-bit handle comes from the app's own SetWindowLong(GWL_WNDPROC) on
+> // this window: bind it to the full HWND and use it.
+> //
+> // This must not assume that WM_NCCREATE is a window's first message: for
+> // an overlapped window with a sizing border WM_GETMINMAXINFO comes first,
+> // and Delphi 1 programs subclass their windows right there (InitWndProc).
+> // Dropping that subclass at WM_NCCREATE sent the message to InitWndProc a
+> // second time, which then faulted on its already cleared CreationControl.
+> //
+> static HANDLE GetWow16ShadowForDispatch(ATOM atom, HWND hwnd)
+> {
+> 	UINT i = HashWow16Shadow(atom, hwnd);
+> 	UINT n;
+> 
+> 	for (n = 0; n < WOW16SHADOW_SIZE; n++, i = (i + 1) & (WOW16SHADOW_SIZE - 1)) {
+> 		if (s_aWow16Shadow[i].fLive) {
+> 			if (s_aWow16Shadow[i].atom == atom && WOW16KEY(s_aWow16Shadow[i].hwnd) == WOW16KEY(hwnd)) {
+> 				if (s_aWow16Shadow[i].hwnd != hwnd) {
+> 					if (WOW16_ISFULLHWND(s_aWow16Shadow[i].hwnd)) {
+> 						s_aWow16Shadow[i].fLive = FALSE;   // stale, see above
+> 						return NULL;
+> 					}
+> 					s_aWow16Shadow[i].hwnd = hwnd;
+> 				}
+> 				return s_aWow16Shadow[i].data;
+> 			}
+> 		} else if (!s_aWow16Shadow[i].fEverUsed) {
+> 			break;   // never-used slot: end of this probe chain, not found
+> 		}
+> 	}
+> 
+> 	return NULL;
+> }
+> 
 > #define NCCR_DEFAULT		0
 > #define NCCR_GETCLASSLONG	1
 > #define NCCR_SETCLASSLONG	2
@@ -2400,7 +2454,7 @@
 > 
 > LRESULT CALLBACK W32Win16WndDispProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 > {
-> 	VPWNDPROC vpWndProc16 = (VPWNDPROC)GetWow16Shadow(gidWNDPROC16, hwnd);
+> 	VPWNDPROC vpWndProc16 = (VPWNDPROC)GetWow16ShadowForDispatch(gidWNDPROC16, hwnd);
 > 	LRESULT ret;
 > 
 > 	//
@@ -2456,24 +2510,6 @@
 > 		
 > 		return 0; /* Let CreateWindow fail */
 > 	}
-> 
-> 	//
-> 	// WM_NCCREATE is the first message a brand-new window ever receives, so
-> 	// any shadow entry still live under this handle is stale -- left by an
-> 	// earlier window whose handle USER32 has since reused. The shadow table
-> 	// is keyed by the 16-bit LOW WORD of the HWND (WOW16KEY), which is
-> 	// recycled across window and app-instance lifetimes, and the WM_NCDESTROY
-> 	// removal below is missed entirely when a window is torn down with its
-> 	// owning task/thread (e.g. the user force-closes an app) rather than by an
-> 	// explicit DestroyWindow routed through here. Drop the cached value so the
-> 	// correct per-CLASS 16-bit wndproc (GCL_MY_WNDPROC) is looked up fresh and
-> 	// re-cached below. Without this a reused CLIPBOARDWNDCLASS handle made a
-> 	// later APPROACH "MgrLTS05" window dispatch to the clipboard wndproc,
-> 	// which never binds MgrLTS05's per-window context -> APPROACH GP-faults on
-> 	// teardown (Lotus tutorial quit after closing its Approach window, Win11).
-> 	//
-> 	if (uMsg == WM_NCCREATE)
-> 		vpWndProc16 = (VPWNDPROC)0;
 > 
 > 	if (!vpWndProc16)
 > 	{
@@ -2575,39 +2611,39 @@
 > }
 > #endif /* W10 */
 > 
-93c430
+93c466
 <     ul = GETBOOL16(GetClassInfo(hInst, pszClass, &t3));
 ---
 >     ul = GETBOOL16(x64GetClassInfo(hInst, pszClass, &t3));
-172a510
+172a546
 > #ifndef W10 /* Not implemented on x64 */
-189a528
+189a564
 > #endif
-263c602
+263c638
 <                 dwProc32 = GetClassLong(hwnd, iOffset);
 ---
 >                 dwProc32 = GetClassLong(hwnd, GCL_MY_WNDPROC);
-308c647
+308c683
 <             ul = GetClassLong(hwnd, GCL_CBCLSEXTRA);
 ---
 >             ul = GetClassLong(hwnd, GCL_CBCLSEXTRA) - GWL_OFFSET;
-312c651
+312c687
 <             ul = GetClassLong(hwnd, iOffset);
 ---
 >             ul = GetClassLong(hwnd, iOffset + (iOffset>=0?GWL_OFFSET:0));
-427c766
+427c802
 <             ul = GetClassLong(hwnd, GCL_CBCLSEXTRA);
 ---
 >             ul = GetClassLong(hwnd, GCL_CBCLSEXTRA) - GWL_OFFSET;
-433c772
+433c808
 <             ul = GetClassWord(hwnd, iOffset);
 ---
 >             ul = GetClassWord(hwnd, iOffset + (iOffset>=0?GWL_OFFSET:0));
-497a837,839
+497a873,875
 > #ifdef W10
 >     VPWNDPROC lpfnWndProc;
 > #endif
-509c851,862
+509c887,898
 <     if (HIWORD(t1.lpszMenuName) != 0) {
 ---
 >     if (HIWORD(t1.lpszMenuName) == 0xFFFF) {
@@ -2622,7 +2658,7 @@
 >         //
 >         t1.lpszMenuName = (LPSTR)(ULONG_PTR)LOWORD(t1.lpszMenuName);
 >     } else if (HIWORD(t1.lpszMenuName) != 0) {
-514c867,878
+514c903,914
 <     if (HIWORD(t1.lpszClassName) == 0) {
 ---
 >     if (HIWORD(t1.lpszClassName) == 0 || HIWORD(t1.lpszClassName) == 0xFFFF) {
@@ -2637,12 +2673,12 @@
 >         // name the buffer is left empty, so RegisterClass fails cleanly rather
 >         // than crashing.
 >         //
-516c880,881
+516c916,917
 <         GetAtomName( (ATOM)t1.lpszClassName, pszClass, WOWCLASS_ATOM_NAME);
 ---
 >         szAtomName[0] = '\0';
 >         GetAtomName( (ATOM)LOWORD(t1.lpszClassName), pszClass, WOWCLASS_ATOM_NAME);
-531a897,908
+531a933,944
 > #ifdef W10
 >     // Windows 10 x64 Hack: USER32.DLL for some reason doesn't contain 
 >     // code to properly dispatch to W32Win16WndProcEx, when Window handle
@@ -2655,7 +2691,7 @@
 > #endif
 > 
 > 
-551a929,952
+551a965,988
 > #ifdef W10
 >     //
 >     // Win11 (gfW10RegFallback): a 16-bit module's window classes are cleaned up
@@ -2680,42 +2716,42 @@
 >     }
 > #endif
 > 
-555a957,962
+555a993,998
 > #ifdef W10
 >     else
 >     {
 >         x64SetClassLongByClassname(HMODINST32(LOWORD(t1.hInstance)), pszClass, GCL_MY_WNDPROC, lpfnWndProc);
 >     }
 > #endif
-652c1059
+652c1095
 <                     dwWndProc32Old = SetClassLong(HWND32(parg16->f1), GCL_WNDPROC, (LONG)dwWndProc32New);
 ---
 >                     dwWndProc32Old = SetClassLong(HWND32(parg16->f1), GCL_MY_WNDPROC, (LONG)dwWndProc32New);
-664c1071
+664c1107
 <                     dwWndProc32Old = SetClassLong(HWND32(parg16->f1), GCL_WNDPROC, l);
 ---
 >                     dwWndProc32Old = SetClassLong(HWND32(parg16->f1), GCL_MY_WNDPROC, l);
-717c1124
+717c1160
 <             if(IsWOWProc (GetClassLong(HWND32(parg16->f1), GCL_WNDPROC))) {
 ---
 >             if(IsWOWProc (GetClassLong(HWND32(parg16->f1), GCL_MY_WNDPROC))) {
-723c1130
+723c1166
 <                 ul = SetClassLong(HWND32(parg16->f1), iOffset, WORD32(parg16->f3));
 ---
 >                 ul = SetClassLong(HWND32(parg16->f1), iOffset, WORD32(parg16->f3) + GWL_OFFSET);
-732c1139
+732c1175
 <             ul = SetClassLong(HWND32(parg16->f1), iOffset, LONG32(parg16->f3));
 ---
 >             ul = SetClassLong(HWND32(parg16->f1), iOffset + (iOffset>=0?GWL_OFFSET:0), LONG32(parg16->f3));
-856c1263
+856c1299
 <             if(IsWOWProc (GetClassLong(hwnd, GCL_WNDPROC))) {
 ---
 >             if(IsWOWProc (GetClassLong(hwnd, GCL_MY_WNDPROC))) {
-858c1265
+858c1301
 <                 ul = SetClassLong(hwnd, GCL_CBCLSEXTRA, (LONG)ul);
 ---
 >                 ul = SetClassLong(hwnd, GCL_CBCLSEXTRA, (LONG)ul + GWL_OFFSET);
-869c1276
+869c1312
 <             ul = SetClassWord(hwnd, iOffset, (WORD)ul);
 ---
 >             ul = SetClassWord(hwnd, iOffset + (iOffset>=0?GWL_OFFSET:0), (WORD)ul);
