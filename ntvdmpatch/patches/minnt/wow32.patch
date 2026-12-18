@@ -218,9 +218,25 @@
 >     RESTORE_THUNKLOCK
 559a566
 >     DECLARE_THUNKLOCK
-663a671
+663a671,684
 >     RELEASE_THUNKLOCK
-668a677
+> #ifdef W10
+>     //
+>     // A 16-bit app gets a failed call's error code by calling kernel32's
+>     // GetLastError through another CallProc32W. Between the two calls,
+>     // WOW, the thunk lock and the emulator run Win32 code on this thread
+>     // that can change the last error (UpdateDosCurrentDirectory above,
+>     // for example), so GetLastError would return something else. Give
+>     // each call the last error the previous one left, as if nothing ran
+>     // in between. Installers, for example, may only create missing
+>     // directories if CreateFile failed with ERROR_PATH_NOT_FOUND.
+>     //
+>     SetLastError(CURRENTPTD()->dwCallProc32LastError);
+> #endif
+668a690,693
+> #ifdef W10
+>     CURRENTPTD()->dwCallProc32LastError = GetLastError();
+> #endif
 >     RESTORE_THUNKLOCK
 --- NT4\private\mvdm\wow32\wkman.c
 +++ nt\private\mvdm\wow32\wkman.c
@@ -1978,7 +1994,7 @@
 > #define RELEASE_THUNKLOCK	
 > #define RESTORE_THUNKLOCK	
 > #endif // W10
-264a367,379
+264a367,382
 > #ifdef W10
 >     DWORD               sys_count[4];   /* syslevel mutex entry counters */
 >     DWORD               cThunkLockReleased; /* Win16Mutex levels this thread has
@@ -1991,35 +2007,38 @@
 >     struct tagSYSLEVEL *sys_mutex[4];   /* syslevel mutex pointers */
 >     HANDLE              yield_event;    /* yield event */
 >     HANDLE              yield_wait_event;/* yield event */
+>     DWORD               dwCallProc32LastError; /* last error the previous
+>                                                generic thunk (CallProc32W) call
+>                                                left, see WK32ICallProc32W */
 > #endif
-306c421
+306c424
 < extern HANDLE hfLog;        // log file handle, if any
 ---
 > extern __declspec(dllexport) HANDLE hfLog;        // log file handle, if any
-310c425
+310c428
 < extern INT    iLogLevel;    // logging level;  0 implies none
 ---
 > extern __declspec(dllexport) INT    iLogLevel;    // logging level;  0 implies none
-381c496
+381c499
 < #ifndef _X86_
 ---
 > #ifndef _X86xx_
-382a498
+382a501
 > #undef pNtVDMState // Wrongly set in vdm.h on x86 
-551c667
+551c670
 < #ifndef _X86_  // emulated CPU
 ---
 > #ifndef _X86xx_  // emulated CPU
-561c677
+561c680
 < #ifndef _X86_
 ---
 > #ifndef _X86xx_
-591a708,711
+591a711,714
 > #ifdef W10
 > BOOL FASTCALL W32Is16CodeSelCallable(DWORD Address);   // real-LDT check; see wow32.c
 > #endif
 > 
-808c928
+808c931
 < //PTERMSRVCORINIFILE gpfnTermsrvCORIniFile;
 ---
 > PTERMSRVCORINIFILE gpfnTermsrvCORIniFile;
