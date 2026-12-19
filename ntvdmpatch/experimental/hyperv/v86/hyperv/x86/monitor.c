@@ -112,6 +112,16 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
  * the mouse in its menu loop (Wolf3D: ~16500 INT 33h/s) paid ~49us per call,
  * nearly all of it the slow path's full register fetch + push.  Set 0 for A/B. */
 #define WHP_MOUSE_BOP_FASTPATH 1
+
+/* AdLib status-read delay-loop collapse (hyperv_adlib_delay_collapse).  The
+ * AdLib programming guide has software read status port 388h ~6x after an
+ * index write and ~35x after a data write to let the OPL settle; on WHP every
+ * read is a VM exit, so each FM register write costed ~30-40 exits (12-19% of
+ * ALL exits in DOOM / Wolf3D / Duke3D music).  At the first read we recognise
+ * the exact delay sequence that follows, perform the remaining reads against
+ * the device in one go (so OPL timer status ages exactly as before) and resume
+ * after it.  Set 0 for A/B. */
+#define WHP_ADLIB_DELAY_COLLAPSE 1
 #define WHP_BOP_MOUSE_IO 0xBD   /* bios.h BIOS_MOUSE_IO_INTERRUPT (INT 33h) */
 
 /* Consecutive (IRQ-pending && guest-IF=0) loop iterations before we arm WHP's
@@ -2736,6 +2746,147 @@ static void handle_memory_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
  *  I/O, odd size, or no trustworthy instruction length) -- the caller then
  *  falls back to the normal full-marshalling path.  Eligibility wrt pending
  *  IRQs / tracing / TF-recovery is checked by the caller. */
+#if WHP_ADLIB_DELAY_COLLAPSE
+/* Read port `port` once more through the normal device path; returns the byte. */
+static BYTE hyperv_adlib_reread(unsigned port)
+{
+    tunnel->_exit_status  = HAX_EXIT_IO;
+    tunnel->io._port      = (uint16_t)port;
+    tunnel->io._size      = 1;
+    tunnel->io._direction = HAX_EXIT_IO_IN;
+    VdmTib.EventInfo.IoInfo.PortNumber = (USHORT)port;
+    VdmTib.EventInfo.IoInfo.Size       = 1;
+    VdmTib.EventInfo.IoInfo.Read       = TRUE;
+    EventVdmIo();
+    return iobuf[0];
+}
+
+/* Called from the I/O fast path for a 1-byte `IN AL,DX` (EC) from the AdLib
+ * status port that has already been serviced (`al` = the value read).  If the
+ * code after it is one of the known delay sequences, finish the sequence here
+ * and write back the resulting state; returns 1 if it did, 0 to let the fast
+ * path continue normally.  Recognised (exact bytes, nothing else):
+ *
+ *   A) unrolled reads (Wolf3D / id sound code, any mode):
+ *        EC EC EC ...            in al,dx  (xN)
+ *      -> N more reads, AL = last value, IP past the run.  IN changes no flags.
+ *
+ *   B) 32-bit counted loops, two exact forms:
+ *      Apogee (Duke3D):          DMX (DOOM):
+ *      top: 4B     dec ebx       top: 31 D2     xor edx,edx
+ *           29 C0  sub eax,eax        66 89 CA  mov dx,cx
+ *           EC     in al,dx  <-       4B        dec ebx
+ *           85 DB  test ebx,ebx       29 C0     sub eax,eax
+ *           7F F8  jg top             EC        in al,dx   <- this exit
+ *                                     85 DB     test ebx,ebx
+ *                                     7F F3     jg top
+ *      -> EBX more reads, EBX=0, EAX=last byte (zero-extended), flags as
+ *         `test 0,0`, IP past the jg; DMX form also EDX = CX zero-extended
+ *         (Apogee leaves EDX alone).
+ *
+ * The code is peeked at Start_of_M_area + CS.base + IP, valid while paging is
+ * off (always the case for real mode and NTVDM's DPMI host); with paging on we
+ * decline. */
+static int hyperv_adlib_delay_collapse(const WHV_RUN_VP_EXIT_CONTEXT *exit,
+                                       unsigned port, BYTE al)
+{
+    const WHV_X64_SEGMENT_REGISTER *cs = &exit->VpContext.Cs;
+    int    is32 = cs->Default;
+    ULONG  ip   = is32 ? (ULONG)exit->VpContext.Rip
+                       : ((ULONG)exit->VpContext.Rip & 0xFFFF);
+    BYTE   c[48];
+    int    k;
+
+    if (state._cr0 & 0x80000000)        /* paging: linear != guest-physical */
+        return 0;
+    if (exit->VpContext.InstructionLength > 1)   /* not a bare EC */
+        return 0;
+    __try {
+        const BYTE *m = (const BYTE *)Start_of_M_area + (ULONG)cs->Base;
+        for (k = 0; k < 48; k++) c[k] = m[ip + k];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    if (c[0] != 0xEC)
+        return 0;
+
+    /* A) unrolled run of `in al,dx` */
+    if (c[1] == 0xEC) {
+        int n = 1;
+        while (n < 47 && c[n] == 0xEC) n++;       /* c[0..n-1] are EC */
+        if (!is32 && ip + n > 0xFFFF)
+            return 0;
+        for (k = 1; k < n; k++)
+            al = hyperv_adlib_reread(port);
+        {
+            WHV_REGISTER_NAME  nm[2] = { WHvX64RegisterRip, WHvX64RegisterRax };
+            WHV_REGISTER_VALUE v[2]  = {0};
+            v[0].Reg64 = exit->VpContext.Rip + (UINT64)n;
+            v[1].Reg64 = (exit->IoPortAccess.Rax & ~0xFFull) | al;
+            if (FAILED(WHvSetVirtualProcessorRegisters(g_Partition, g_VpIndex, nm, 2, v)))
+                haxmvm_panic("WHvSetVirtualProcessorRegisters(adlib unrolled) failed");
+        }
+        return 1;
+    }
+
+    /* B) DMX / Apogee counted loop (32-bit code only) */
+    if (is32 && c[1] == 0x85 && c[2] == 0xDB && c[3] == 0x7F) {
+        int   rel   = (signed char)c[4];
+        int   back  = -(rel + 5);               /* bytes from loop top to this IN */
+        int   dmx;                              /* 1 = DMX form (sets EDX) */
+        BYTE  t[8];
+        if (back == 3)      dmx = 0;
+        else if (back == 8) dmx = 1;
+        else return 0;
+        if (ip < (ULONG)back)
+            return 0;
+        __try {
+            const BYTE *m = (const BYTE *)Start_of_M_area + (ULONG)cs->Base;
+            for (k = 0; k < back; k++) t[k] = m[ip - back + k];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return 0;
+        }
+        if (dmx ? !(t[0] == 0x31 && t[1] == 0xD2 && t[2] == 0x66 && t[3] == 0x89 &&
+                    t[4] == 0xCA && t[5] == 0x4B && t[6] == 0x29 && t[7] == 0xC0)
+                : !(t[0] == 0x4B && t[1] == 0x29 && t[2] == 0xC0))
+            return 0;
+        {
+            WHV_REGISTER_NAME  gn[2] = { WHvX64RegisterRbx, WHvX64RegisterRdx };
+            WHV_REGISTER_VALUE gv[2] = {0};
+            LONG   n;
+            UINT64 rcx = exit->IoPortAccess.Rcx;
+            UINT64 rdx, fl;
+            if (FAILED(WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex, gn, 2, gv)))
+                return 0;
+            n = (LONG)(ULONG)gv[0].Reg64;       /* iterations still to run */
+            if (n <= 0 || n > 4096)             /* last pass, or not a delay */
+                return 0;
+            for (k = 0; k < n; k++)
+                al = hyperv_adlib_reread(port);
+            rdx = dmx ? ((gv[1].Reg64 & ~0xFFFFFFFFull) | (rcx & 0xFFFF))
+                      : gv[1].Reg64;
+            /* test ebx,ebx with ebx=0: ZF=PF=1, SF=OF=CF=0 (AF undefined) */
+            fl = (exit->VpContext.Rflags & ~0x8C5ull) | 0x44;
+            {
+                WHV_REGISTER_NAME  nm[5] = { WHvX64RegisterRip, WHvX64RegisterRax,
+                                             WHvX64RegisterRbx, WHvX64RegisterRdx,
+                                             WHvX64RegisterRflags };
+                WHV_REGISTER_VALUE v[5]  = {0};
+                v[0].Reg64 = exit->VpContext.Rip + 5;     /* EC 85 DB 7F xx */
+                v[1].Reg64 = (exit->IoPortAccess.Rax & ~0xFFFFFFFFull) | al;
+                v[2].Reg64 = gv[0].Reg64 & ~0xFFFFFFFFull;
+                v[3].Reg64 = rdx;
+                v[4].Reg64 = fl;
+                if (FAILED(WHvSetVirtualProcessorRegisters(g_Partition, g_VpIndex, nm, 5, v)))
+                    haxmvm_panic("WHvSetVirtualProcessorRegisters(adlib loop) failed");
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+#endif /* WHP_ADLIB_DELAY_COLLAPSE */
+
 static int hyperv_io_fastpath(const WHV_RUN_VP_EXIT_CONTEXT *exit)
 {
     const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &exit->IoPortAccess;
@@ -2784,6 +2935,14 @@ static int hyperv_io_fastpath(const WHV_RUN_VP_EXIT_CONTEXT *exit)
         memcpy(&rax, iobuf, size);
         new_rax = (io->Rax & ~mask) | (rax & mask);
     }
+
+#if WHP_ADLIB_DELAY_COLLAPSE
+    /* AdLib status read: finish a recognised delay sequence in one exit. */
+    if (!io->AccessInfo.IsWrite && size == 1 && adv == 1 &&
+        (io->PortNumber == 0x388 || io->PortNumber == 0x38A) &&
+        hyperv_adlib_delay_collapse(exit, io->PortNumber, (BYTE)new_rax))
+        return 1;
+#endif
 
     /* Push back RIP (always) and RAX (IN only).  We intentionally do NOT
      * preserve the interrupt shadow here: the fast path runs only when no IRQ
