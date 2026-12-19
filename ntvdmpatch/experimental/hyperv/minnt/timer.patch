@@ -1,6 +1,74 @@
 --- NT4\private\mvdm\softpc.new\base\system\timer.c
 +++ nt\private\mvdm\softpc.new\base\system\timer.c
-2171a2172,2201
+428a429,490
+> #if defined(NTVDM) && defined(HAXM)
+> extern void GetPerfCounterUsecs(struct host_timeval *time, PLARGE_INTEGER pliTime);
+> 
+> /* Timer-0 count read-back kept in phase with the BIOS tick (HAXM/WHP).
+>  *
+>  * RealTimeCountCounterZero free-runs on host time, while 0:46C is advanced
+>  * on the heartbeat/IRQ0 schedule; the two are not phase-locked, so on WHP the
+>  * counter wrapped a large part of a period away from the 0:46C increment.  A
+>  * guest clock built from 0:46C * 65536 + (65536 - count) -- Quake's
+>  * Sys_FloatTime -- then stepped back about one tick per tick, dropped the
+>  * backward step and kept the forward one: Quake's clock ran ~2x (measured).
+>  * On real hardware the counter wraps exactly when IRQ0 bumps 0:46C.
+>  *
+>  * So, at the default rate (count 65536, where 0:46C advances once per counter
+>  * period), restart the read-back period whenever a read sees 0:46C changed,
+>  * and hold at 1 if the next increment is late -- for up to half a period,
+>  * after which the free-running count is used again so delay loops polling the
+>  * counter with the tick stalled still progress.  Periodic modes 2/3 only. */
+> LOCAL BOOL                t0s_valid = FALSE;
+> LOCAL word                t0s_tick;
+> LOCAL struct host_timeval t0s_anchor;
+> 
+> LOCAL int timer0_bda_synced_count(int countread)
+> {
+>         struct host_timeval now;
+>         word          tick;
+>         LONGLONG      us;
+>         unsigned long clocks;
+> 
+>         if ((timers[0].m != RATE_GEN && timers[0].m != SQUAREWAVE_GEN) ||
+>             timers[0].initialCount != 0x10000L || timers[0].bcd == BCD ||
+>             timers[0].gate == GATE_SIGNAL_LOW) {
+>                 t0s_valid = FALSE;
+>                 return countread;
+>         }
+>         sas_loadw(0x46c, &tick);
+>         GetPerfCounterUsecs(&now, NULL);
+>         if (!t0s_valid || tick != t0s_tick) {
+>                 /* first read, or 0:46C moved since the last read: new period */
+>                 BOOL first = !t0s_valid;
+>                 t0s_valid  = TRUE;
+>                 t0s_tick   = tick;
+>                 t0s_anchor = now;
+>                 if (first)
+>                         return countread;
+>                 return 0;                            /* 0 == 65536: period start */
+>         }
+>         us = (LONGLONG)(now.tv_sec - t0s_anchor.tv_sec) * 1000000 +
+>              ((LONGLONG)now.tv_usec - (LONGLONG)t0s_anchor.tv_usec);
+>         if (us < 0)
+>                 us = 0;
+>         if (us > 1000000)
+>                 return countread;
+>         clocks = (unsigned long)(us * 1193182 / 1000000);
+>         if (clocks < 0x10000UL)
+>                 return (int)((0x10000UL - clocks) & 0xFFFF);
+>         if (clocks < 0x18000UL)
+>                 return 1;                            /* 0:46C increment still due */
+>         return countread;                            /* tick stalled: free-run */
+> }
+> #endif /* NTVDM && HAXM */
+> 
+1104a1167,1170
+> #ifdef HAXM
+>         if (pcu == &timers[0])
+>             countread = timer0_bda_synced_count(countread);
+> #endif
+2171a2238,2267
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -31,7 +99,7 @@
 >          * matches the other backends.
 >          */
 > #ifndef HAXM
-2178a2209
+2178a2275
 > #endif
 --- NT4\private\mvdm\softpc.new\host\src\nt_timer.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_timer.c
