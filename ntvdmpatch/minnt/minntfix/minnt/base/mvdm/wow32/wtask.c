@@ -203,6 +203,8 @@ BOOL    xxxUserYield(VOID)
      return TRUE;
 }
 
+static UINT s_cQueuedPostReturns;  // consecutive early returns, see below
+
 BOOL    xxxWaitForMsgAndEvent(IN HANDLE hevent)
 {
     DWORD count, ret;
@@ -214,6 +216,24 @@ BOOL    xxxWaitForMsgAndEvent(IN HANDLE hevent)
     GETFRAMEPTR(ptd->vpStack, pFrame);
     LOGDEBUG(LOG_TRACE,("%04X          xxxWaitForMsgAndEvent\n", pFrame->wTDB));
 #endif
+    //
+    // WOWEXEC's main loop removes only one message per message wake, and
+    // MsgWaitForMultipleObjects only wakes for messages that arrived since
+    // the queue was last looked at. A posted message left behind (two
+    // arrived together, or WM_WOWEXECSTARTAPP posted to ourselves by
+    // WK32WowWaitForMsgAndEvent) would then wait until some later message
+    // happened to wake us -- a queued Win16 launch did not start while
+    // another app was running. So report a message right away when a posted
+    // one is already waiting. Only a few times in a row, though: should a
+    // posted message ever be one WOWEXEC's PeekMessage does not remove, we
+    // must still go back to waiting instead of spinning.
+    //
+    if (HIWORD(GetQueueStatus(QS_POSTMESSAGE)) & QS_POSTMESSAGE) {
+        if (++s_cQueuedPostReturns <= 8) {
+            return FALSE;
+        }
+    }
+    s_cQueuedPostReturns = 0;
     ReleaseThunkLock(&count);
     ret = MsgWaitForMultipleObjects(1, &hevent, FALSE, INFINITE, QS_ALLEVENTS);
     RestoreThunkLock(count);
