@@ -109,6 +109,17 @@ static DWORD g_fastmmio_burst = 0;
 #ifndef HAXM_IO_FASTPATH_NV
 #define HAXM_IO_FASTPATH_NV 1
 #endif
+
+/* AdLib status-read delay-loop collapse (haxm_adlib_delay_collapse), on the
+ * HAXM_IO_FASTPATH_NV path.  Same as the WHP backend's
+ * WHP_ADLIB_DELAY_COLLAPSE: software reads status port 388h ~6x after an
+ * index write and ~35x after a data write, i.e. ~30-40 exits per FM register
+ * write.  At the first read we recognise the exact delay sequence that
+ * follows, perform the remaining reads against the device (so OPL timer status
+ * ages exactly as before) and resume after it.  Set 0 for A/B. */
+#ifndef HAXM_ADLIB_DELAY_COLLAPSE
+#define HAXM_ADLIB_DELAY_COLLAPSE 1
+#endif
 #if HAXM_IO_FASTPATH_NV
 /* VGA register block -- writes here drive the flat-aperture planar reconstruction
  * (or palette/CRTC), so they MUST keep the per-exit sync (stay on the slow path). */
@@ -629,6 +640,104 @@ Return Value:
     CloseHandle(hSystem);
 }
 
+#if HAXM_IO_FASTPATH_NV && HAXM_ADLIB_DELAY_COLLAPSE
+/* Called on the I/O fast path right after EventVdmIo() serviced a 1-byte
+ * non-string IN from the AdLib status port (iobuf[0] = value read).  The HAXM
+ * driver has ALREADY advanced RIP past the IN when it exits, and on the next
+ * run copies iobuf into AL (handle_io_post) -- after any SET_REGS we issue.
+ * So: fetch the registers, check the code at the IN, run the remaining reads
+ * (last value stays in iobuf for the driver to load into AL), set the state the
+ * sequence would leave and move RIP past it.  Recognised (exact bytes only):
+ *
+ *   A) unrolled reads (Wolf3D / id sound code, any mode):
+ *        EC EC EC ...            in al,dx  (xN)
+ *   B) 32-bit counted loops, two exact forms:
+ *      Apogee (Duke3D):          DMX (DOOM):
+ *      top: 4B     dec ebx       top: 31 D2     xor edx,edx
+ *           29 C0  sub eax,eax        66 89 CA  mov dx,cx
+ *           EC     in al,dx  <-       4B        dec ebx
+ *           85 DB  test ebx,ebx       29 C0     sub eax,eax
+ *           7F F8  jg top             EC        in al,dx   <- this exit
+ *                                     85 DB     test ebx,ebx
+ *                                     7F F3     jg top
+ *      -> EBX more reads, EBX=0, EAX upper bits 0 (AL from iobuf), flags as
+ *         `test 0,0`, RIP past the jg; DMX form also EDX = CX zero-extended.
+ *
+ * Code is peeked at Start_of_M_area + CS.base + IP (paging off only).  Anything
+ * else returns without touching the guest state. */
+static void haxm_adlib_delay_collapse(void)
+{
+    DWORD  bytes;
+    int    is32, k, n;
+    ULONG  ip;                  /* offset of the IN that exited */
+    BYTE   c[48], t[8];
+    const BYTE *m;
+
+    if (!DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL))
+        return;
+    if (state._cr0 & 0x80000000)
+        return;
+    is32 = state._cs.operand_size;
+    ip   = (ULONG)state._rip - 1;
+    if (!is32) ip &= 0xFFFF;
+    m = (const BYTE *)Start_of_M_area + (ULONG)state._cs.base;
+    __try {
+        for (k = 0; k < 48; k++) c[k] = m[ip + k];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (c[0] != 0xEC)
+        return;
+
+    /* A) unrolled run of `in al,dx` */
+    if (c[1] == 0xEC) {
+        n = 1;
+        while (n < 47 && c[n] == 0xEC) n++;     /* c[0..n-1] are EC */
+        if (!is32 && ip + n > 0xFFFF)
+            return;
+        for (k = 1; k < n; k++)
+            EventVdmIo();                       /* iobuf[0] = latest status */
+        state._rip += (uint64)(n - 1);
+        DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+        return;
+    }
+
+    /* B) Apogee / DMX counted loop (32-bit code only) */
+    if (is32 && c[1] == 0x85 && c[2] == 0xDB && c[3] == 0x7F) {
+        int back = -((signed char)c[4] + 5);    /* loop top -> this IN */
+        int dmx;
+        LONG cnt;
+        if (back == 3)      dmx = 0;
+        else if (back == 8) dmx = 1;
+        else return;
+        if (ip < (ULONG)back)
+            return;
+        __try {
+            for (k = 0; k < back; k++) t[k] = m[ip - back + k];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return;
+        }
+        if (dmx ? !(t[0] == 0x31 && t[1] == 0xD2 && t[2] == 0x66 && t[3] == 0x89 &&
+                    t[4] == 0xCA && t[5] == 0x4B && t[6] == 0x29 && t[7] == 0xC0)
+                : !(t[0] == 0x4B && t[1] == 0x29 && t[2] == 0xC0))
+            return;
+        cnt = (LONG)state._ebx;                 /* iterations still to run */
+        if (cnt <= 0 || cnt > 4096)
+            return;
+        for (k = 0; k < cnt; k++)
+            EventVdmIo();
+        state._rbx &= ~0xFFFFFFFFull;
+        state._rax &= ~0xFFFFFFFFull;           /* sub eax,eax; AL <- iobuf */
+        if (dmx)
+            state._rdx = (state._rdx & ~0xFFFFFFFFull) | (state._rcx & 0xFFFF);
+        /* test ebx,ebx with ebx=0: ZF=PF=1, SF=OF=CF=0 (AF undefined) */
+        state._rflags = (state._rflags & ~0x8C5ull) | 0x44;
+        state._rip += 4;                        /* 85 DB 7F xx */
+        DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+    }
+}
+#endif
+
 EXPORT
 VOID
 cpu_simulate(
@@ -790,6 +899,12 @@ Return Value:
                 EventVdmStringIo();
             else
                 EventVdmIo();
+#if HAXM_ADLIB_DELAY_COLLAPSE
+            if (!(tunnel->io._flags & 1) && tunnel->io._size == 1 &&
+                tunnel->io._direction == HAX_EXIT_IO_IN &&
+                (tunnel->io._port == 0x388 || tunnel->io._port == 0x38A))
+                haxm_adlib_delay_collapse();
+#endif
             continue;
         }
 #endif
