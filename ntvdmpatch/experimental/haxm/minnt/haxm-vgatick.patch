@@ -351,8 +351,7 @@
 2392a2406,2407
 > 	noteMapMaskValue(value);	/* per-plane detector for the WHP VRAM sync */
 > 
-2400a2416,2445
-> 
+2401a2417,2446
 > /* Latch/ALU state detector for the WHP VRAM aperture (v86/hyperv/x86/sas.c).
 >  * In a 256-colour mode (13h and unchained Mode-X) the WHP backend maps A0000
 >  * as a flat host buffer and replays the bytes the guest wrote through CVIDC at
@@ -382,3 +381,36 @@
 > 	return 0;
 > #endif  //NEC_98
 > }
+> 
+2444c2489,2507
+< #ifdef NTVDM
+---
+> #if defined(NTVDM) && defined(HAXM)
+> /* HAXM/WHP: realistic blanking.  The stock waveform below keeps "display
+>  * disabled" (bit 0) set for 6 of every 13.5 ms (states 0, 2 and 3) and, in
+>  * active display, flips bit 0 only on a 100 us grid.  Real VGA blanks ~10% of
+>  * a frame and has a horizontal retrace every ~32 us.  On a hardware-virtualized
+>  * CPU, where every status read is a ~12-20 us VM exit, that made Duke3D spend
+>  * ~60% of wall time in "wait for display active" (before each VESA page flip,
+>  * up to 6 ms) and "wait for one horizontal retrace" (before each palette write,
+>  * 200-300 us) loops.  Keep the cycle length and the 1 ms vertical retrace
+>  * (bit 3 -> frame pacing unchanged) but shorten vertical blanking to 0.5 ms
+>  * either side of it, and in active display flip bit 0 on every read (see
+>  * IPSTAT1_FAST_DE below) so an hsync wait completes in two reads. */
+> #define IPSTAT1_FAST_DE		1
+> #define IPSTAT1_STATE_0    	(5)
+> #define IPSTAT1_STATE_1     	(IPSTAT1_STATE_0 + 115)
+> #define IPSTAT1_STATE_2     	(IPSTAT1_STATE_1 + 5)
+> #define IPSTAT1_STATE_3     	(IPSTAT1_STATE_2 + 10)
+> #define IPSTAT1_CYCLE_TIME  	IPSTAT1_STATE_3
+> #elif defined(NTVDM)
+2542a2606,2612
+> #ifdef IPSTAT1_FAST_DE
+>        {   /* horizontal retrace: alternate on every read */
+>            SAVED int hs_flip = 0;
+>            hs_flip ^= 1;
+>            *value |= (half_word)hs_flip;
+>        }
+> #else
+2544a2615
+> #endif
