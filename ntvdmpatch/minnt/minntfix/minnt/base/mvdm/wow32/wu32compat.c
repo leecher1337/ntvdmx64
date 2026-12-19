@@ -617,13 +617,27 @@ static HWND WINAPI xxxWOWFindWindow(LPCSTR lpClassName, LPCSTR lpWindowName)
 // minus the BITMAPFILEHEADER: a BITMAPINFOHEADER, then its color table,
 // then the pixel bits -- CreateDIBitmap needs nothing else.
 //
+// Resources may also use the old OS/2 1.x layout: a 12-byte
+// BITMAPCOREHEADER with an RGBTRIPLE color table (Visual Basic 3.0's
+// toolbox pictures for the drive, directory and file list boxes, for
+// example). Reading those as a BITMAPINFOHEADER takes the bit count and
+// color count from inside the color table, so the pixel bits are looked
+// for at the wrong place and the picture comes out garbled. Such a
+// bitmap is converted to a BITMAPINFOHEADER with an RGBQUAD color table
+// first.
+//
 static HBITMAP WINAPI xxxWOWLoadBitmapA(HINSTANCE hmod, LPCSTR lpName, LPBYTE pResData, DWORD cbResData)
 {
     LPBITMAPINFOHEADER lpbi = (LPBITMAPINFOHEADER)pResData;
+    LPBITMAPINFO lpbmi = (LPBITMAPINFO)pResData;
     LPBYTE lpBits;
     DWORD  cColors;
     HDC    hdc;
     HBITMAP hbm;
+    struct {
+        BITMAPINFOHEADER bmiHeader;
+        RGBQUAD          bmiColors[256];
+    } bmiCore;
 
     UNREFERENCED_PARAMETER(hmod);
     UNREFERENCED_PARAMETER(lpName);
@@ -636,12 +650,40 @@ static HBITMAP WINAPI xxxWOWLoadBitmapA(HINSTANCE hmod, LPCSTR lpName, LPBYTE pR
         return NULL;
     }
 
-    cColors = lpbi->biClrUsed ? lpbi->biClrUsed
-                               : (lpbi->biBitCount <= 8 ? (1u << lpbi->biBitCount) : 0);
-    lpBits  = pResData + lpbi->biSize + cColors * sizeof(RGBQUAD);
+    if (lpbi->biSize == sizeof(BITMAPCOREHEADER)) {
+        LPBITMAPCOREHEADER lpbc = (LPBITMAPCOREHEADER)pResData;
+        RGBTRIPLE *prgbt = (RGBTRIPLE *)(pResData + sizeof(BITMAPCOREHEADER));
+        DWORD i;
+
+        cColors = lpbc->bcBitCount <= 8 ? (1u << lpbc->bcBitCount) : 0;
+        RtlZeroMemory(&bmiCore.bmiHeader, sizeof(bmiCore.bmiHeader));
+        bmiCore.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmiCore.bmiHeader.biWidth       = lpbc->bcWidth;
+        bmiCore.bmiHeader.biHeight      = lpbc->bcHeight;
+        bmiCore.bmiHeader.biPlanes      = lpbc->bcPlanes;
+        bmiCore.bmiHeader.biBitCount    = lpbc->bcBitCount;
+        bmiCore.bmiHeader.biCompression = BI_RGB;
+        for (i = 0; i < cColors; i++) {
+            bmiCore.bmiColors[i].rgbBlue     = prgbt[i].rgbtBlue;
+            bmiCore.bmiColors[i].rgbGreen    = prgbt[i].rgbtGreen;
+            bmiCore.bmiColors[i].rgbRed      = prgbt[i].rgbtRed;
+            bmiCore.bmiColors[i].rgbReserved = 0;
+        }
+        lpBits = (LPBYTE)(prgbt + cColors);
+        lpbi   = &bmiCore.bmiHeader;
+        lpbmi  = (LPBITMAPINFO)&bmiCore;
+    } else {
+        cColors = lpbi->biClrUsed ? lpbi->biClrUsed
+                                   : (lpbi->biBitCount <= 8 ? (1u << lpbi->biBitCount) : 0);
+        lpBits  = pResData + lpbi->biSize + cColors * sizeof(RGBQUAD);
+        if (lpbi->biSize == sizeof(BITMAPINFOHEADER) &&
+            lpbi->biCompression == BI_BITFIELDS) {
+            lpBits += 3 * sizeof(DWORD);    // color masks follow the header
+        }
+    }
 
     hdc = GetDC(NULL);
-    hbm = CreateDIBitmap(hdc, lpbi, CBM_INIT, lpBits, (LPBITMAPINFO)pResData, DIB_RGB_COLORS);
+    hbm = CreateDIBitmap(hdc, lpbi, CBM_INIT, lpBits, lpbmi, DIB_RGB_COLORS);
     ReleaseDC(NULL, hdc);
 
     return hbm;
