@@ -348,6 +348,37 @@
 ---
 > 	if (graphics_controller.mode.as_bfld.write_mode != new_mode.as_bfld.write_mode
 > 	    || EGA_CPU.write_mode != new_mode.as_bfld.write_mode)
-2391a2405,2406
-> 
+2392a2406,2407
 > 	noteMapMaskValue(value);	/* per-plane detector for the WHP VRAM sync */
+> 
+2400a2416,2445
+> 
+> /* Latch/ALU state detector for the WHP VRAM aperture (v86/hyperv/x86/sas.c).
+>  * In a 256-colour mode (13h and unchained Mode-X) the WHP backend maps A0000
+>  * as a flat host buffer and replays the bytes the guest wrote through CVIDC at
+>  * the next VM exit.  That replay can only reproduce plain write-mode-0 stores:
+>  * a latch copy (write mode 1: the read loads the latches, the write stores
+>  * them to all enabled planes), write modes 2/3, set/reset, the ALU function,
+>  * rotation, a bit mask other than 0xFF, or a read-mode-1 colour compare all
+>  * depend on the VGA hardware state at the time of the access, which a flat
+>  * buffer cannot represent.  Return 1 while any of these is selected so the
+>  * backend traps A0000 and services every access through CVIDC; games that
+>  * keep the default state (DOOM, BLOOD) stay on the fast flat path.  Example:
+>  * a Mode-X engine that copies changed tiles from its back page to the visible
+>  * page with write-mode-1 MOVSB -- untrapped, the visible page never changes. */
+> GLOBAL int getVramLatchTrap IFN0()
+> {
+> #ifndef NEC_98
+> 	if (!get_256_colour_mode())
+> 		return 0;
+> 	if (graphics_controller.miscellaneous.as_bfld.memory_map > 1)
+> 		return 0;				/* aperture not at A0000 */
+> 	return graphics_controller.mode.as_bfld.write_mode != 0
+> 	    || graphics_controller.mode.as_bfld.read_mode != 0
+> 	    || graphics_controller.enable_set_or_reset.as_bfld.enable_set_or_reset != 0
+> 	    || graphics_controller.data_rotate.as.abyte != 0	/* ALU function / rotate */
+> 	    || (getVideobit_prot_mask() & 0xff) != 0xff;	/* bit mask (as read back via 3CFh) */
+> #else
+> 	return 0;
+> #endif  //NEC_98
+> }

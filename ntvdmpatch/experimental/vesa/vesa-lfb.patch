@@ -517,7 +517,7 @@
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
 71a72
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-799a801,822
+796a798,818
 > 		if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS)
 > 		{
 > 			s_vram_last_blit = now;
@@ -539,12 +539,12 @@
 > 	if (host_lfb_active())
 > 	{
 > 		DWORD now = GetTickCount();
-> 
 --- NT4\private\mvdm\v86\hyperv\x86\sas.c
 +++ nt\private\mvdm\v86\hyperv\x86\sas.c
 46a47
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-577a579,598
+600a602,620
+>         DWORD now = GetTickCount();
 >         if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS) {
 >             s_vram_last_blit = now;
 >             host_graphics_tick();
@@ -563,5 +563,3 @@
 >      * limit.  Mirrors the trapped-aperture path above.
 >      */
 >     if (host_lfb_active()) {
->         DWORD now = GetTickCount();
-> 

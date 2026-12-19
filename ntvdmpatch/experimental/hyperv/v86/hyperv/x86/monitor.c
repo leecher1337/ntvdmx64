@@ -62,6 +62,30 @@ BOOL trap_exceptions = FALSE;
 
 extern int  ErrorDialogBox(char *message, char *Edit, DWORD dwOptions);
 extern GLOBAL VOID haxm_sync_vram(VOID);
+extern GLOBAL VOID haxm_vram_reeval_trap(VOID);
+extern GLOBAL BOOL haxm_vram_take_latch_disarm(VOID);
+
+/* Guest in protected mode (CR0.PE and not V86) at the current exit, taken from
+ * the WHP exit context -- state._cr0/_eflags can be stale on the I/O fast path
+ * and the trapped-VRAM path, which skip the full register fetch.  Used by
+ * sas.c to keep the real-mode-only WHP_MODEX_LATCH_TRAP out of PM games. */
+static int g_exit_guest_pm = 0;
+int hyperv_guest_in_pm(void) { return g_exit_guest_pm; }
+
+/* A guest write to a VGA register (3C0h-3CFh) can change whether the A0000
+ * aperture must be trapped (sas.c vram_apply_mapping: e.g. a Mode-X game
+ * selecting write mode 1 for a latch copy).  The VRAM sync that re-evaluates
+ * the trap runs at the START of each exit, i.e. before the OUT is emulated, so
+ * without this the new state would only take effect at the next exit and the
+ * guest's following VRAM accesses would hit the wrong mapping.  Re-evaluate
+ * right after the register write instead.  Arming here is lossless: the flat
+ * buffer was already flushed to CVIDC by this exit's sync. */
+static void hyperv_vga_io_done(const WHV_X64_IO_PORT_ACCESS_CONTEXT *io)
+{
+    if (io->AccessInfo.IsWrite &&
+        io->PortNumber >= 0x3C0 && io->PortNumber <= 0x3CF)
+        haxm_vram_reeval_trap();
+}
 extern BOOL host_hwint_hook IPT1(IS32, int_no);
 extern BOOL host_swint_hook IPT1(IS32, int_no);
 extern BOOL host_exint_hook IPT2(IS32, exp_no, IS32, error_code);
@@ -2974,6 +2998,8 @@ cpu_simulate(
         InterlockedExchange(&g_in_whvrunvp,   0);
         if (FAILED(hr))
             haxmvm_panic("WHvRunVirtualProcessor failed (0x%08X)", hr);
+        g_exit_guest_pm = exit.VpContext.ExecutionState.Cr0Pe &&
+                          !(exit.VpContext.Rflags & 0x20000);
 
         ASSERT(InterlockedDecrement(&NumTasks) < 0);
 
@@ -3003,6 +3029,7 @@ cpu_simulate(
             && !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED)
             && !g_retf_on_next_exit
             && hyperv_io_fastpath(&exit)) {
+            hyperv_vga_io_done(&exit.IoPortAccess);
             io_fast_prev = 1;
             continue;        /* -> top of loop -> goto run_vcpu (no push/fetch) */
         }
@@ -3196,6 +3223,7 @@ cpu_simulate(
                 state._rip += adv;
             }
             MARK(REG_GROUP_GPRS);
+            hyperv_vga_io_done(io);
 
             /* If YODA is single-stepping, notify the per-instruction
              * trace machinery here.  IO exits don't go through the #DB
@@ -3239,6 +3267,15 @@ cpu_simulate(
              * sas_PR/PW -> CVIDC read_b/write_b).  On success the shadow GPRs
              * and RIP are already advanced.  Anything it can't decode (or a
              * non-video GPA) falls back to the legacy reconstruction. */
+            /* The sync at the top of this exit just dropped a latch-only trap
+             * (WHP_MODEX_LATCH_TRAP, e.g. the guest switched to protected mode
+             * with it armed): the aperture is flat again, so re-run the
+             * instruction natively rather than decoding it as real-mode code.
+             * Nothing was changed, so mark nothing for the push. */
+            if ((is_video || in_aperture) && haxm_vram_take_latch_disarm()) {
+                g_vram_only_gprs_dirty = 1;
+                continue;
+            }
             if (is_video || in_aperture) {
                 if (hyperv_emulate_vram_access(&exit.MemoryAccess)) {
                     /* Handler touched only GPRs (it MARKed GPRS) -> let the

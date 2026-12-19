@@ -538,6 +538,32 @@ static void sync_one_page(DWORD gpa, PBYTE shadow, PBYTE vram,
                           * that WHP_EGA_TRAP 0 -> flat-only -> garbled-but-not-striped. */
 #endif
 
+/* WHP_MODEX_LATCH_TRAP: also trap A0000 in a 256-colour mode (13h / Mode-X)
+ * while the guest has a VGA latch/ALU state selected -- write mode 1-3,
+ * set/reset, ALU function/rotate, bit mask != 0xFF or read mode 1 (vga_prts.c
+ * getVramLatchTrap).  The flat-buffer replay below only reproduces plain
+ * write-mode-0 stores, so e.g. a write-mode-1 latch copy from the back page to
+ * the visible page never shows up.  Only armed while such a state is selected
+ * (games normally switch it on just around their copy loops), so plain Mode-X
+ * renderers such as DOOM stay on the fast flat path.  Re-evaluated right after
+ * every VGA register write (monitor.c hyperv_vga_io_done) so the switch happens
+ * before the guest's next VRAM access.
+ * Real/V86 mode only: the in-process decoder (monitor.c
+ * hyperv_emulate_vram_access) assumes real-mode code and addresses the
+ * non-VRAM operand of MOVS/STOS/LODS as segment base + offset in the M area,
+ * so a protected-mode extender game (DOOM via DOS/4GW selects a latch state
+ * too) must stay on the flat path -- it was decoded as 16-bit code and its
+ * MOVSD wrote "outside M".  Set 0 for A/B. */
+#ifndef WHP_MODEX_LATCH_TRAP
+#define WHP_MODEX_LATCH_TRAP 1
+#endif
+extern int getVramLatchTrap(void);   /* vga_prts.c: 256-colour latch/ALU state selected */
+extern int hyperv_guest_in_pm(void); /* monitor.c: CR0.PE && !EFLAGS.VM at this exit */
+
+/* Set when this exit's re-evaluation dropped a WHP_MODEX_LATCH_TRAP (the guest
+ * went to protected mode or left the latch state); see haxm_vram_take_latch_disarm. */
+static BOOL s_vram_latch_disarm_now = FALSE;
+
 /* Forward decls: defined just after haxm_sync_vram (need vram_invalidate_shadow). */
 static void vram_apply_mapping(uint64_t lo, uint64_t size);
 static void vram_reeval_trap(void);
@@ -566,6 +592,7 @@ GLOBAL VOID haxm_sync_vram(VOID)
      * desired state is in place.  When trapped the flat buffer is not the
      * source of truth, so skip the shadow scan and just keep the host surface
      * painted. */
+    s_vram_latch_disarm_now = FALSE;
     vram_reeval_trap();
     if (vram_is_trapped()) {
         /* Rate-limit: every trapped guest write is its own VM exit, so this
@@ -699,7 +726,33 @@ static BOOL     s_vram_trapped   = FALSE;
 static uint64_t s_vram_map_lo    = 0;
 static uint64_t s_vram_map_size  = 0;
 
+static BOOL     s_vram_trap_planar = FALSE;  /* trapped for a planar mode (not just WHP_MODEX_LATCH_TRAP) */
+
 static BOOL vram_is_trapped(void) { return s_vram_trapped; }
+
+/* End of a WHP_MODEX_LATCH_TRAP window.  Every trapped access already went
+ * through CVIDC, but sas_PW8/16/32 also mirror each stored value into the flat
+ * buffer and the shadow (VIDEO_STRATEGY 1 read-back).  The usual re-prime
+ * (vram_invalidate_shadow) would replay those bytes as plain write-mode-0
+ * stores under whatever Map-Mask is current -- a write-mode-1 tile copy came
+ * back as every byte written to all four planes (4-pixel-wide "chunky"
+ * output).  Make the flat buffer look already-synced instead. */
+static void vram_rebaseline_after_latch_trap(void)
+{
+    DWORD vram_size;
+    PBYTE vram;
+
+    if (gvi_pc_high_regen < gvi_pc_low_regen) return;
+    vram_size = gvi_pc_high_regen - gvi_pc_low_regen + 1;
+    if (vram_size > 0x20000) vram_size = 0x20000;   /* shadow allocation size */
+    vram      = (PBYTE)getPtrToPhysAddrByte(gvi_pc_low_regen);
+    if (VRAM_GRAPHICS_SELFHEAL && getVramPerPlane()) {
+        memset(vram, 0xFF, vram_size);                  /* self-heal: 0xFF = consumed */
+        memset((PBYTE)haxm_videocmp_copy, 0xFF, vram_size);
+    } else {
+        memcpy((PBYTE)haxm_videocmp_copy, vram, vram_size);  /* shadow-diff: no change */
+    }
+}
 
 /* Runtime video strategy: 1 = fast flat aperture + selective trap (default), 3 =
  * full-CVIDC (route every VRAM touch through the fault->emulate->CVIDC path, like
@@ -709,8 +762,10 @@ int             g_video_strategy = 1;
 
 static void vram_apply_mapping(uint64_t lo, uint64_t size)
 {
-    BOOL want_trap = WHP_EGA_TRAP
-                  && getVramPlanarTrap();
+    BOOL want_planar = WHP_EGA_TRAP && getVramPlanarTrap();
+    BOOL want_trap   = want_planar
+                    || (WHP_EGA_TRAP && WHP_MODEX_LATCH_TRAP &&
+                        !hyperv_guest_in_pm() && getVramLatchTrap());
     uint64_t manage_hi;
 
     if (size == 0) return;
@@ -751,13 +806,21 @@ static void vram_apply_mapping(uint64_t lo, uint64_t size)
             hyperv_map_gpa_range(flat_lo, hi - flat_lo, (void *)(Start_of_M_area + flat_lo),
                                  WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite |
                                  WHvMapGpaRangeFlagTrackDirtyPages);
-        if (!want_trap)
-            vram_invalidate_shadow();          /* re-prime the flat-path shadow scan */
+        if (!want_trap) {
+            if (s_vram_trapped && !s_vram_trap_planar &&
+                lo == s_vram_map_lo && size == s_vram_map_size) {
+                vram_rebaseline_after_latch_trap();  /* CVIDC already current */
+                s_vram_latch_disarm_now = TRUE;
+            }
+            else
+                vram_invalidate_shadow();      /* re-prime the flat-path shadow scan */
+        }
     }
 
-    s_vram_map_lo   = lo;
-    s_vram_map_size = size;
-    s_vram_trapped  = want_trap;
+    s_vram_map_lo      = lo;
+    s_vram_map_size    = size;
+    s_vram_trapped     = want_trap;
+    s_vram_trap_planar = want_trap && want_planar;
 }
 
 /* Re-evaluate only the trap state for the region hax_set_ram last mapped --
@@ -766,6 +829,28 @@ static void vram_reeval_trap(void)
 {
     if (s_vram_map_size)
         vram_apply_mapping(s_vram_map_lo, s_vram_map_size);
+}
+
+/* Called by monitor.c right after a guest write to a VGA register, so a trap
+ * state change (WHP_MODEX_LATCH_TRAP) takes effect before the guest's next
+ * VRAM access instead of at the next exit's sync.  Strategy 3 keeps the
+ * aperture trapped for good, so leave it alone there. */
+GLOBAL VOID haxm_vram_reeval_trap(VOID)
+{
+    if (g_video_strategy == 1)
+        vram_reeval_trap();
+}
+
+/* TRUE (once) if this exit's VRAM sync just dropped a latch trap.  A memory
+ * exit for the aperture in that case was caused by the now-removed trap --
+ * typically real-mode code armed it and the guest switched to protected mode
+ * before touching VRAM -- so monitor.c re-runs the instruction on the flat
+ * mapping instead of handing it to the real-mode-only decoder. */
+GLOBAL BOOL haxm_vram_take_latch_disarm(VOID)
+{
+    BOOL r = s_vram_latch_disarm_now;
+    s_vram_latch_disarm_now = FALSE;
+    return r;
 }
 
 /* Enable full-CVIDC (strategy 3) for a planar-font TSR such as spdos/WPS.
