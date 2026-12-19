@@ -108,6 +108,12 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
  * device state, e.g. SKYROADS' OPL-timer status poll hanging. */
 #define WHP_IO_FASTPATH 1
 
+/* Mouse INT 33h BOP fast path (hyperv_mouse_bop_fastpath).  A game polling
+ * the mouse in its menu loop (Wolf3D: ~16500 INT 33h/s) paid ~49us per call,
+ * nearly all of it the slow path's full register fetch + push.  Set 0 for A/B. */
+#define WHP_MOUSE_BOP_FASTPATH 1
+#define WHP_BOP_MOUSE_IO 0xBD   /* bios.h BIOS_MOUSE_IO_INTERRUPT (INT 33h) */
+
 /* Consecutive (IRQ-pending && guest-IF=0) loop iterations before we arm WHP's
  * interrupt-window notification (see hyperv_arm_interrupt_window).  High enough
  * that a normally-delivering guest's brief transient IF=0 windows never trip it
@@ -2808,6 +2814,67 @@ static int hyperv_io_fastpath(const WHV_RUN_VP_EXIT_CONTEXT *exit)
     return 1;
 }
 
+/* Mouse INT 33h BOP fast path.  The read-only polling functions -- 03h get
+ * position/buttons, 05h/06h button press/release info, 0Bh read motion
+ * counters -- only take and return AX/BX/CX/DX (mouse_io_interrupt ->
+ * do_mouse_function reads nothing else), so fetch just those four, run the
+ * normal BOP handler and write back the four plus RIP past the 3-byte BOP,
+ * instead of the slow path's fetch-all + push-all.  Real/V86 mode only (the
+ * BD stub runs there; DPMI reflects INT 33h to it).  Anything else -- other
+ * functions, stream I/O active, a non-BD BOP -- returns 0 and takes the slow
+ * path, which fetches the full state itself.  Eligibility wrt pending IRQs /
+ * tracing / TF recovery is checked by the caller, as for the I/O fast path. */
+static int hyperv_mouse_bop_fastpath(const WHV_RUN_VP_EXIT_CONTEXT *exit)
+{
+    extern boolean stream_io_enabled;          /* video.c */
+    const WHV_VP_EXCEPTION_CONTEXT *ex = &exit->VpException;
+    WHV_REGISTER_NAME  names[5] = { WHvX64RegisterRax, WHvX64RegisterRbx,
+                                    WHvX64RegisterRcx, WHvX64RegisterRdx,
+                                    WHvX64RegisterRip };
+    WHV_REGISTER_VALUE vals[5];
+    uint32_t           saved_dirty;
+    HRESULT            hr;
+
+    if (ex->ExceptionType != VECTOR_UD || ex->InstructionByteCount < 3 ||
+        ex->InstructionBytes[0] != 0xC4 || ex->InstructionBytes[1] != 0xC4 ||
+        ex->InstructionBytes[2] != WHP_BOP_MOUSE_IO)
+        return 0;
+    if (exit->VpContext.ExecutionState.Cr0Pe && !(exit->VpContext.Rflags & 0x20000))
+        return 0;
+    if (stream_io_enabled)
+        return 0;
+
+    memset(vals, 0, sizeof(vals));
+    hr = WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex, names, 4, vals);
+    if (FAILED(hr))
+        return 0;
+    switch ((USHORT)vals[0].Reg64) {
+    case 0x03: case 0x05: case 0x06: case 0x0B: break;
+    default:   return 0;
+    }
+
+    /* The setters MARK GPRS dirty; this path pushes its own registers and
+     * re-enters the guest without a flush, so keep the mask as it was. */
+    saved_dirty   = g_dirty_mask;
+    state._rax    = vals[0].Reg64;
+    state._rbx    = vals[1].Reg64;
+    state._rcx    = vals[2].Reg64;
+    state._rdx    = vals[3].Reg64;
+    (*BIOS[WHP_BOP_MOUSE_IO])();
+    g_dirty_mask  = saved_dirty;
+
+    vals[0].Reg64 = state._rax;
+    vals[1].Reg64 = state._rbx;
+    vals[2].Reg64 = state._rcx;
+    vals[3].Reg64 = state._rdx;
+    vals[4].Reg64 = exit->VpContext.Rip + 3;
+    hr = WHvSetVirtualProcessorRegisters(g_Partition, g_VpIndex, names, 5, vals);
+    if (FAILED(hr))
+        haxmvm_panic("WHvSetVirtualProcessorRegisters(mouse BOP fastpath) "
+                     "failed (0x%08X)", hr);
+    return 1;
+}
+
 EXPORT
 VOID
 cpu_simulate(
@@ -3054,6 +3121,18 @@ cpu_simulate(
             hyperv_vga_io_done(&exit.IoPortAccess);
             io_fast_prev = 1;
             continue;        /* -> top of loop -> goto run_vcpu (no push/fetch) */
+        }
+
+        /* Mouse INT 33h BOP fast path -- same eligibility and continuation as
+         * the I/O fast path above. */
+        if (WHP_MOUSE_BOP_FASTPATH
+            && exit.ExitReason == WHvRunVpExitReasonException
+            && !(*pNtVDMState & VDM_INTERRUPT_PENDING)
+            && !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED)
+            && !g_retf_on_next_exit
+            && hyperv_mouse_bop_fastpath(&exit)) {
+            io_fast_prev = 1;
+            continue;
         }
 
         /*
