@@ -2,6 +2,66 @@
 +++ nt\private\mvdm\softpc.new\base\inc\sndblst.h
 105a106
 > #define DSP_WRITE_DIRECT    0x10    // Start direct mode single cycle output (8-bit PCM mono)
+--- NT4\private\mvdm\softpc.new\host\src\nt_sb.c
++++ nt\private\mvdm\softpc.new\host\src\nt_sb.c
+332a333,369
+> //
+> // When the multimedia devices can't be set up (no usable wave output device,
+> // e.g. in a remote desktop session without audio), the SB and MPU port
+> // handlers used to retry InitDevices on every single port access. A program
+> // polling the MPU status port does that thousands of times a second, and each
+> // attempt enumerated the wave devices and reallocated the wave buffers, so
+> // such a program crawled (the Omniscent demo sat at its logo for minutes).
+> // Retry at most every SB_INIT_RETRY_MS instead, so a device that only appears
+> // later (audio enabled, session reconnected with audio) is still picked up.
+> //
+> 
+> #define SB_INIT_RETRY_MS 2000
+> 
+> static BOOL bInitDevicesFailed = FALSE;
+> static DWORD dwInitDevicesFailTick;
+> 
+> static BOOL
+> EnsureDevices(
+>     VOID
+>     )
+> {
+>     if (bDevicesActive) {
+>         return TRUE;
+>     }
+>     if (bInitDevicesFailed &&
+>         GetTickCount() - dwInitDevicesFailTick < SB_INIT_RETRY_MS) {
+>         return FALSE;
+>     }
+>     if (InitDevices()) {
+>         bInitDevicesFailed = FALSE;
+>         return TRUE;
+>     }
+>     bInitDevicesFailed = TRUE;
+>     dwInitDevicesFailTick = GetTickCount();
+>     return FALSE;
+> }
+> 
+560,564c597,599
+<     if (!bDevicesActive) {
+<         if (!InitDevices()) {
+<             // no wave device, forget it
+<             return;
+<         }
+---
+>     if (!EnsureDevices()) {
+>         // no wave device, forget it
+>         return;
+669,673c704,706
+<     if (!bDevicesActive) {
+<         if (!InitDevices()) {
+<             // no wave device, forget it
+<             return;
+<         }
+---
+>     if (!EnsureDevices()) {
+>         // no wave device, forget it
+>         return;
 --- NT4\private\mvdm\softpc.new\host\src\nt_sbdsp.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sbdsp.c
 171c171,172
@@ -9,15 +69,49 @@
 ---
 >     MidiOutPoll,
 >     DirectModeSingleByteWrite
-692a694,698
+457a459,462
+>         // This runs again on every retry of InitDevices when no usable wave
+>         // device was found, so create them only once. (They used to be
+>         // created anew on each attempt and the old ones were never closed.)
+>         //
+459,464c464,481
+<         DspWaveSem = CreateSemaphore(NULL, 0, 100, NULL);
+<         ThreadStarted = CreateEvent(NULL, FALSE, FALSE, NULL);
+<         ThreadFinished = CreateEvent(NULL, FALSE, FALSE, NULL);
+<         DspResetEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+<         DspResetDone = CreateEvent(NULL, FALSE, FALSE, NULL);
+<         DspWavePlayed = CreateEvent(NULL, FALSE, FALSE, NULL);
+---
+>         if (!DspWaveSem) {
+>             DspWaveSem = CreateSemaphore(NULL, 0, 100, NULL);
+>         }
+>         if (!ThreadStarted) {
+>             ThreadStarted = CreateEvent(NULL, FALSE, FALSE, NULL);
+>         }
+>         if (!ThreadFinished) {
+>             ThreadFinished = CreateEvent(NULL, FALSE, FALSE, NULL);
+>         }
+>         if (!DspResetEvent) {
+>             DspResetEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+>         }
+>         if (!DspResetDone) {
+>             DspResetDone = CreateEvent(NULL, FALSE, FALSE, NULL);
+>         }
+>         if (!DspWavePlayed) {
+>             DspWavePlayed = CreateEvent(NULL, FALSE, FALSE, NULL);
+>         }
+510a528,529
+>     DspWaveSem = ThreadStarted = ThreadFinished = NULL;
+>     DspResetEvent = DspResetDone = DspWavePlayed = NULL;
+692a712,716
 >         
 >     case DirectModeSingleByteWrite:
 >         // Ignored
 >         DSPWriteState = WriteCommand;
 >         break;
-929a936,940
+928a953,957
+>         break;
 >         
 >     case DSP_WRITE_DIRECT:
 >     	dprintf2(("Cmd- DSP Write direct"));
 >         DSPWriteState = DirectModeSingleByteWrite;
->         break;

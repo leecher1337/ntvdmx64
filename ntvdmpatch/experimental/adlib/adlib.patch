@@ -16,27 +16,27 @@
 ---
 >         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc &&
 > 		timeKillEventProc && timeSetEventProc && timeGetTimeProc) {
-599a610,611
+634a645,646
 > 	case 0x0:
 > 	case 0x2:
-633a646
+668a681
 > 	case ADLIB_STATUS_PORT+2:
-703a717
+736a750
 > 	case 0x0:
-707a722,724
+740a755,757
 > 	case 0x02:
 >         port = ADLIB_REGISTER_SELECT_PORT+2;
 >         break;
-708a726,727
+741a759,760
 > 	case 0x1:
 > 	case 0x3:
-800a820,824
+833a853,857
 > 	case ADLIB_REGISTER_SELECT_PORT+2:
 >         DisplaySbMode(DISPLAY_ADLIB);
 >         FMRegisterSelectWord(data);
 >         break;
 > 
-801a826
+834a859
 > 	case ADLIB_DATA_PORT+2:
 --- NT4\private\mvdm\softpc.new\host\src\nt_sbfm.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sbfm.c
