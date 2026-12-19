@@ -116,6 +116,14 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
  * Keen's loop exits ~13000x/s -> ~20ms to recover; DOOM never reaches it. */
 #define INTWIN_STUCK_ITERS 256
 
+/* ...or once an IRQ has been held back by IF=0 for this long (wall time).
+ * The iteration count alone fails a guest whose every slow exit happens with
+ * IF=0 while it runs with IF=1 in between: Wolf3D's menu polls the mouse via
+ * INT 33h (BOP inside the handler, ~16500/s) and pokes the VGA in cli/out/sti
+ * pairs -- each 256 exits armed the window once, so IRQ0 got through ~60x/s
+ * instead of 700x/s (slow music, laggy keys).  Well under one 700 Hz period. */
+#define INTWIN_LATE_US 500
+
 /* PIT-rate timer NUDGE thread (sound timing).  The 18 Hz heartbeat already
  * GENERATES the right tick count; the problem (PERF-TMR) is DELIVERY: the timer
  * IRQ is injected at the top of cpu_simulate, so when the guest goes compute-
@@ -2936,16 +2944,30 @@ cpu_simulate(
          * IRQ0-stuck-in-service race (a delivered-but-never-EOI'd IRQ0 wedges
          * the 8259).  Gating it out keeps Keen fixed without perturbing DOOM. */
         {
-            static int s_if0_pend_streak = 0;
+            static int      s_if0_pend_streak = 0;
+            static LONGLONG s_if0_pend_since  = 0;   /* QPC at streak start */
+            static LONGLONG s_late_qpc        = 0;   /* INTWIN_LATE_US in QPC ticks */
+            int late = 0;
             int stuck = (*pNtVDMState & VDM_INTERRUPT_PENDING)
                      && !(state._eflags & 0x200);
             if (stuck) {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                if (!s_late_qpc) {
+                    LARGE_INTEGER f;
+                    QueryPerformanceFrequency(&f);
+                    s_late_qpc = f.QuadPart * INTWIN_LATE_US / 1000000;
+                    if (!s_late_qpc) s_late_qpc = 1;
+                }
+                if (s_if0_pend_streak == 0)
+                    s_if0_pend_since = now.QuadPart;
                 if (s_if0_pend_streak < INTWIN_STUCK_ITERS)
                     s_if0_pend_streak++;
+                late = (now.QuadPart - s_if0_pend_since) >= s_late_qpc;
             } else {
                 s_if0_pend_streak = 0;
             }
-            hyperv_arm_interrupt_window(s_if0_pend_streak >= INTWIN_STUCK_ITERS);
+            hyperv_arm_interrupt_window(s_if0_pend_streak >= INTWIN_STUCK_ITERS || late);
         }
 
         /* Symmetric full-state push (paired with the full-state fetch
