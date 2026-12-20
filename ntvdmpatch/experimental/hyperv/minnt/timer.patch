@@ -1,6 +1,12 @@
 --- NT4\private\mvdm\softpc.new\base\system\timer.c
 +++ nt\private\mvdm\softpc.new\base\system\timer.c
-428a429,490
+109a110,114
+> #ifdef HAXM
+> /* nt_eoi.c: set by the WHP monitor when host_DelayHwInterrupt delays are real
+>  * (wall-clock) instead of the untimed quick events of HAXM/WHP builds. */
+> extern volatile ULONG g_DelayIrqPollMode;
+> #endif
+428a434,495
 > #if defined(NTVDM) && defined(HAXM)
 > extern void GetPerfCounterUsecs(struct host_timeval *time, PLARGE_INTEGER pliTime);
 > 
@@ -63,12 +69,12 @@
 > }
 > #endif /* NTVDM && HAXM */
 > 
-1104a1167,1170
+1104a1172,1175
 > #ifdef HAXM
 >         if (pcu == &timers[0])
 >             countread = timer0_bda_synced_count(countread);
 > #endif
-2171a2238,2267
+2171a2243,2288
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -98,8 +104,35 @@
 >          * tick per heartbeat naturally, so steady-state behaviour
 >          * matches the other backends.
 >          */
-> #ifndef HAXM
-2178a2275
+> #ifdef HAXM
+>         /* Timed delays (WHP): the re-raise is held back by DelayIrqLine until
+>          * the delay expires, so the keyboard/cascade IRQs already in IRR are
+>          * accepted first -- the starvation described above cannot happen.
+>          * Deliver the backlog instead of dropping it: with spaced ticks a
+>          * heartbeat often arrives before the previous batch is through, and
+>          * dropping it lost whole batches (SkyRoads 180 Hz -> ~90 Hz). */
+>         if (g_DelayIrqPollMode) {
+>             if (host_DelayHwInterrupt(CPU_TIMER_INT,
+>                                       EoiIntsPending,
+>                                       timer_delay_size
+>                                       ))
+>                {
+>                 EoiPending = EoiIntsPending;
+>                 }
+>             }
+> #else
+2178a2296
+> #endif
+2291a2410,2419
+> #ifdef HAXM
+>                             /* Timed delays (WHP): spread this heartbeat's n
+>                              * ticks over 9/10 of the interval, i.e. close to
+>                              * the real PIT period.  The stock spacing packs
+>                              * them into the first 3/4 and leaves a >15 ms gap
+>                              * before the next heartbeat (Wolf3D at 700 Hz). */
+>                             if (g_DelayIrqPollMode)
+>                                 timer_delay_size= (HOST_IDEAL_ALARM - HOST_IDEAL_ALARM / 10) / n;
+>                             else
 > #endif
 --- NT4\private\mvdm\softpc.new\host\src\nt_timer.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_timer.c
@@ -157,3 +190,99 @@
 >          * by the PIT-counter wrap in updateCount). */
 >         while (TimerEventUSec.QuadPart <= CurrHeartBeat.QuadPart) {
 >             TimerEventUSec.QuadPart += SYSTEM_TICK_INTV;
+--- NT4\private\mvdm\softpc.new\host\src\nt_eoi.c
++++ nt\private\mvdm\softpc.new\host\src\nt_eoi.c
+77a78,99
+> 
+> /* Wall-clock delayed interrupts for the WHP backend.
+>  *
+>  * On HAXM/WHP builds quick events are not timed: gen_add_q_event calls the
+>  * callback at once (quick_ev.c), so the delay requested here never happened.
+>  * The timer heartbeat (18.2 Hz) raises ~8 timer ticks at a time for a 140 Hz
+>  * PIT, and TimerEoiHook asks for a gap of timer_delay_size (~4.6 ms) between
+>  * them -- without the delay they reached the guest back to back (<1 ms
+>  * apart).  DOOM's DMX timer handler acknowledges the PIC early and runs its
+>  * music/clock services with interrupts enabled; a timer interrupt arriving
+>  * while it is still busy is skipped, so a quarter to half of all timer ticks
+>  * were lost: DOOM's game clock ran at 19-33 Hz instead of 35 Hz and the
+>  * music played slowly.
+>  *
+>  * When the monitor sets g_DelayIrqPollMode, a delayed line is released by
+>  * host_DelayHwInterruptPoll once its deadline has passed; the monitor calls it
+>  * after every VM exit and from its timer thread, which sleeps until the next
+>  * deadline (host_DelayHwInterruptNextDueUs). */
+> volatile ULONG g_DelayIrqPollMode = 0;
+> static volatile ULONG s_DelayIrqDueMask = 0;
+> static LONGLONG s_DelayIrqDue[16];
+> static LONGLONG s_DelayIrqQpf = 0;
+296a319,322
+>             if (s_DelayIrqDueMask & IrqLine) {
+>                 s_DelayIrqDueMask &= ~IrqLine;
+>                 DelayIrqLine &= ~IrqLine;
+>                 }
+306a333,346
+>         if (g_DelayIrqPollMode) {
+>             LARGE_INTEGER now;
+>             if (!s_DelayIrqQpf) {
+>                 LARGE_INTEGER f;
+>                 QueryPerformanceFrequency(&f);
+>                 s_DelayIrqQpf = f.QuadPart;
+>                 }
+>             QueryPerformanceCounter(&now);
+>             DelayHandle[IrqLineNum] = 0;
+>             s_DelayIrqDue[IrqLineNum] = now.QuadPart +
+>                                         (LONGLONG)(Delay - 200) * s_DelayIrqQpf / 1000000;
+>             s_DelayIrqDueMask |= IrqLine;
+>             }
+>         else
+356a397,446
+> }
+> 
+> /* Microseconds until the earliest delayed line is due (0 if already due),
+>  * or -1 if no line is delayed.  Lets the WHP timer thread sleep until then. */
+> LONG host_DelayHwInterruptNextDueUs(void)
+> {
+>    LARGE_INTEGER now;
+>    ULONG mask = s_DelayIrqDueMask;
+>    LONGLONG best = 0;
+>    ULONG line;
+>    BOOL any = FALSE;
+> 
+>    if (!mask || !s_DelayIrqQpf)
+>        return -1;
+>    for (line = 0; line < 16; line++) {
+>        if (!(mask & (1 << line)))
+>            continue;
+>        if (!any || s_DelayIrqDue[line] < best)
+>            best = s_DelayIrqDue[line];
+>        any = TRUE;
+>        }
+>    QueryPerformanceCounter(&now);
+>    if (best <= now.QuadPart)
+>        return 0;
+>    return (LONG)((best - now.QuadPart) * 1000000 / s_DelayIrqQpf);
+> }
+> 
+> /* Release the delayed interrupt lines whose deadline has passed (see
+>  * g_DelayIrqPollMode).  Called by the WHP monitor after every VM exit and by
+>  * its timer thread, so a line is also released while the CPU thread is idle
+>  * (HLT, BIOS keyboard wait) or the guest runs without exits. */
+> void host_DelayHwInterruptPoll(void)
+> {
+>    LARGE_INTEGER now;
+>    ULONG mask = s_DelayIrqDueMask;
+>    ULONG line;
+> 
+>    if (!mask)
+>        return;
+>    QueryPerformanceCounter(&now);
+>    for (line = 0; line < 16; line++) {
+>        if (!(mask & (1 << line)) || now.QuadPart < s_DelayIrqDue[line])
+>            continue;
+>        host_ica_lock();
+>        if ((s_DelayIrqDueMask & (1 << line)) && now.QuadPart >= s_DelayIrqDue[line]) {
+>            s_DelayIrqDueMask &= ~(1 << line);
+>            DelayIrqQuickEvent(line);
+>            }
+>        host_ica_unlock();
+>        }

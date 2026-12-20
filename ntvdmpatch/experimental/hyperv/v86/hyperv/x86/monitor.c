@@ -155,6 +155,28 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
  * ~9% generation truncation is now fixed in timer.c (remainder-carry). */
 #define WHP_PIT_TIMER_THREAD 1
 
+/* WHP_DELAYED_IRQ_POLL: honour host_DelayHwInterrupt's delay (nt_eoi.c).
+ * Quick events are untimed on HAXM/WHP, so the ~4.6 ms gap TimerEoiHook asks
+ * for between the timer ticks one heartbeat raises was skipped and the guest
+ * got them in bursts of ~8 back to back.  DOOM's DMX timer handler drops a
+ * tick that arrives while it is still running: its game clock ran at 19-33 Hz
+ * instead of 35 Hz and the music was slow.  With 1 the delayed line is
+ * released on a wall-clock deadline, checked after every exit (the PIT nudge
+ * thread above guarantees an exit at least every 2 ms while the PIT is fast;
+ * below that it sleeps until the next deadline and releases the line itself).
+ * timer.c then spreads a heartbeat's ticks over the interval and keeps the
+ * backlog instead of dropping it (safe: a delayed line cannot starve lower
+ * IRQs).  Armed only while the guest runs in protected mode -- see the exit
+ * loop.  Set 0 for A/B. */
+#ifndef WHP_DELAYED_IRQ_POLL
+#define WHP_DELAYED_IRQ_POLL 1
+#endif
+#if WHP_DELAYED_IRQ_POLL
+extern volatile ULONG g_DelayIrqPollMode;
+extern void host_DelayHwInterruptPoll(void);
+extern LONG host_DelayHwInterruptNextDueUs(void);
+#endif
+
 VOID EventVdmIo(VOID);
 VOID EventVdmMemAccess(VOID);
 VOID EventVdmBop(VOID);
@@ -964,7 +986,22 @@ static DWORD WINAPI pit_timer_thread_proc(LPVOID arg)
         pit_hz = 1193180UL / pit0;
 
         if (pit_hz < PIT_TIMER_HZ_FLOOR) {   /* default/slow PIT -> heartbeat handles it */
+#if WHP_DELAYED_IRQ_POLL
+            /* still release delayed IRQ lines (keyboard, timer catch-up) */
+            LONG due = host_DelayHwInterruptNextDueUs();
+            if (due < 0 || due > 20000) due = 20000;
+            if (hTimer && due > 0) {
+                LARGE_INTEGER t;
+                t.QuadPart = -(LONGLONG)due * 10;
+                SetWaitableTimer(hTimer, &t, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(hTimer, 100);
+            } else if (due > 0) {
+                Sleep(due / 1000 ? due / 1000 : 1);
+            }
+            host_DelayHwInterruptPoll();
+#else
             Sleep(20);
+#endif
             continue;
         }
         /* Cancel FASTER than the guest's compute-bound exit rate (~300/s),
@@ -3050,6 +3087,9 @@ cpu_simulate(
 #if WHP_PIT_TIMER_THREAD
     pit_timer_start_if_needed();   /* PIT-rate timer thread (sound timing fix) */
 #endif
+#if WHP_DELAYED_IRQ_POLL
+    g_DelayIrqPollMode = 0;        /* armed per exit: protected-mode guests only */
+#endif
 
     /* Publish the VCPU/main thread ID so cpu_interrupt() (called from
      * timer / event / com / mouse worker threads) can tell when to
@@ -3244,10 +3284,19 @@ cpu_simulate(
         hr = WHvRunVirtualProcessor(g_Partition, g_VpIndex,
                                     &exit, sizeof(exit));
         InterlockedExchange(&g_in_whvrunvp,   0);
+#if WHP_DELAYED_IRQ_POLL
+        host_DelayHwInterruptPoll();   /* release delayed IRQ lines that are due */
+#endif
         if (FAILED(hr))
             haxmvm_panic("WHvRunVirtualProcessor failed (0x%08X)", hr);
         g_exit_guest_pm = exit.VpContext.ExecutionState.Cr0Pe &&
                           !(exit.VpContext.Rflags & 0x20000);
+#if WHP_DELAYED_IRQ_POLL
+        /* Timed IRQ delays only for protected-mode (DPMI/extender) guests.
+         * Real-mode games (SkyRoads 180 Hz, Wolf3D 700 Hz) run better with the
+         * stock untimed delivery: pacing cost them guest CPU and ticks. */
+        g_DelayIrqPollMode = g_exit_guest_pm;
+#endif
 
         ASSERT(InterlockedDecrement(&NumTasks) < 0);
 
