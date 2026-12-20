@@ -69,12 +69,25 @@
 > }
 > #endif /* NTVDM && HAXM */
 > 
-1104a1172,1175
+1030a1098,1100
+> #ifdef HAXM
+>         unsigned long oldModulo = pcu->initialCount;
+> #endif
+1060a1131,1138
+> #ifdef HAXM
+>             /* ... but not when the same count is merely re-armed.  The
+>              * heartbeat queues a burst of IRQ0s (18.2 Hz on HAXM/WHP), and
+>              * Lemmings re-arms 4000h (72.8 Hz) every frame to keep IRQ0 in
+>              * step with the retrace: each reload threw the queued burst away
+>              * -> 8-60 IRQ0/s instead of 72.8, game in slow motion. */
+>             if (modulo != oldModulo)
+> #endif
+1104a1183,1186
 > #ifdef HAXM
 >         if (pcu == &timers[0])
 >             countread = timer0_bda_synced_count(countread);
 > #endif
-2171a2243,2288
+2171a2254,2299
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -121,9 +134,9 @@
 >                 }
 >             }
 > #else
-2178a2296
+2178a2307
 > #endif
-2291a2410,2419
+2291a2421,2430
 > #ifdef HAXM
 >                             /* Timed delays (WHP): spread this heartbeat's n
 >                              * ticks over 9/10 of the interval, i.e. close to
