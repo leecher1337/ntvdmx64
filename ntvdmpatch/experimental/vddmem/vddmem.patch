@@ -429,7 +429,7 @@
 > extern void vdd_capture_init(void); /* nt_vddcap.c: raw-VDD-pointer fault-and-emulate fallback
 >                                       * for when vddmem0 (CCPU-only, and Win7-only in practice)
 >                                       * isn't in play -- always the case for WHP. */
-1323a1327,1330
+1324a1328,1331
 > 
 > 	/* vddmem0's zero-page trick is CCPU-only and never attempted here, so
 > 	 * VddZeroPageActive is always FALSE for WHP -- this always arms. */

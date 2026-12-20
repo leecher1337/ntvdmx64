@@ -902,6 +902,7 @@ static uint64_t s_vram_map_size  = 0;
 static BOOL     s_vram_trap_planar = FALSE;  /* trapped for a planar mode (not just WHP_MODEX_LATCH_TRAP) */
 
 static BOOL vram_is_trapped(void) { return s_vram_trapped; }
+GLOBAL BOOL haxm_vram_is_trapped(VOID) { return s_vram_trapped; }   /* monitor.c VRAM interpreter */
 
 /* End of a WHP_MODEX_LATCH_TRAP window.  Every trapped access already went
  * through CVIDC, but sas_PW8/16/32 also mirror each stored value into the flat
