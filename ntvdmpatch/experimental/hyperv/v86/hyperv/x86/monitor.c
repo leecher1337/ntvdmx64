@@ -171,6 +171,9 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
 #ifndef WHP_DELAYED_IRQ_POLL
 #define WHP_DELAYED_IRQ_POLL 1
 #endif
+#ifndef WHP_DELAYED_IRQ_MIN_COUNT
+#define WHP_DELAYED_IRQ_MIN_COUNT (1193182UL / 400)  /* pace only PIT <= ~400 Hz */
+#endif
 #if WHP_DELAYED_IRQ_POLL
 extern volatile ULONG g_DelayIrqPollMode;
 extern void host_DelayHwInterruptPoll(void);
@@ -3294,8 +3297,12 @@ cpu_simulate(
 #if WHP_DELAYED_IRQ_POLL
         /* Timed IRQ delays only for protected-mode (DPMI/extender) guests.
          * Real-mode games (SkyRoads 180 Hz, Wolf3D 700 Hz) run better with the
-         * stock untimed delivery: pacing cost them guest CPU and ticks. */
-        g_DelayIrqPollMode = g_exit_guest_pm;
+         * stock untimed delivery: pacing cost them guest CPU and ticks.
+         * Likewise fast PIT rates: the spaced ticks are released at VM exits
+         * or the 500 Hz nudge, so above ~400 Hz pacing caps IRQ0 at the
+         * release rate (BLOOD 961 Hz -> ~500 IRQ0/s, game slowed down). */
+        g_DelayIrqPollMode = g_exit_guest_pm &&
+                             GetTimer0InitialCount() >= WHP_DELAYED_IRQ_MIN_COUNT;
 #endif
 
         ASSERT(InterlockedDecrement(&NumTasks) < 0);
