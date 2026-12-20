@@ -543,7 +543,7 @@
 +++ nt\private\mvdm\v86\hyperv\x86\sas.c
 46a47
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-600a602,620
+769a771,789
 >         DWORD now = GetTickCount();
 >         if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS) {
 >             s_vram_last_blit = now;

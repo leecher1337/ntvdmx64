@@ -387,6 +387,23 @@ hax_MapViewOfSection(IN HANDLE SectionHandle,
  * Set 0 to force shadow-diff everywhere. */
 #define VRAM_GRAPHICS_SELFHEAL 1
 
+/* Self-heal sync cost (DOOM Mode Y, one sync per Map-Mask OUT, ~27000/s).
+ * Measured per exit: ~8.6 us for the WHvQueryGpaRangeDirtyBitmap hypercall
+ * (as much as the VM exit itself) plus ~6 us per scanned page, because the
+ * scan compared every remaining byte of the page after the first written one
+ * and then memset the whole 4 KB -- while a column only puts ~16 bytes into
+ * a page.  Together ~63% of wall time.  With 1: skip clean (all-0xFF)
+ * stretches with SSE2 (scan_first_nonFF), forward and reset only the written
+ * qwords, and in self-heal mode drop the dirty-bitmap query: scanning the
+ * whole 64 KB aperture for non-0xFF bytes (~3-4 us) is cheaper than asking WHP
+ * which pages to scan, and it cannot miss a page (no full-scan safety net
+ * needed).  Same bytes are forwarded in the same order as before.  Measured:
+ * sync ~23 -> ~5 us per exit; DOOM's Map-Mask rate (= columns drawn) rose
+ * from ~27000/s to ~60000/s. */
+#ifndef VRAM_SELFHEAL_FASTSCAN
+#define VRAM_SELFHEAL_FASTSCAN 1
+#endif
+
 /* Minimum gap between visible host-surface blits (host_graphics_tick), in
  * ms.  ~15 ms ~= 66 Hz.  Decouples the expensive blit from the per-exit VRAM
  * sync; see haxm_sync_vram(). */
@@ -420,6 +437,134 @@ static BOOL vram_resize_bitmap(DWORD vram_size)
     vram_dirty_bitmap_for_size = vram_size;
     return TRUE;
 }
+
+#if VRAM_SELFHEAL_FASTSCAN
+/* ---- Fast 0xFF scan (from the HAXM backend's sas.c, plus a 64-byte step) --
+ * SSE2 PCMPEQB + PMOVMSKB, emitted as raw opcode bytes because the NTVDM SDK
+ * compiler has no <emmintrin.h>.  SSE2 is guaranteed on
+ * every host that runs Hyper-V.  movdqu is unaligned-safe.  Clean stretches
+ * are skipped 64 bytes per step (four loads ANDed together), then 16 bytes,
+ * then a byte loop pinpoints the first non-0xFF byte. */
+#ifndef VRAM_SCAN_SSE2
+#define VRAM_SCAN_SSE2 1
+#endif
+
+/* First offset in [p, p+len) where p[j] != 0xFF, or len if all 0xFF. */
+static DWORD scan_first_nonFF(const BYTE *p, DWORD len)
+{
+#if VRAM_SCAN_SSE2
+	DWORD result;
+	__asm {
+		push    esi
+		mov     esi, p
+		mov     edx, len
+		xor     ecx, ecx              ; ecx = j
+		_emit 0x66                    ; pcmpeqb xmm1, xmm1  (xmm1 = all 0xFF)
+		_emit 0x0F
+		_emit 0x74
+		_emit 0xC9
+	nff_64:                               ; 64 bytes per step while clean
+		lea     eax, [ecx+64]
+		cmp     eax, edx
+		ja      nff_sse
+		_emit 0xF3                    ; movdqu xmm0, [esi+ecx]
+		_emit 0x0F
+		_emit 0x6F
+		_emit 0x04
+		_emit 0x0E
+		_emit 0xF3                    ; movdqu xmm2, [esi+ecx+16]
+		_emit 0x0F
+		_emit 0x6F
+		_emit 0x54
+		_emit 0x0E
+		_emit 0x10
+		_emit 0xF3                    ; movdqu xmm3, [esi+ecx+32]
+		_emit 0x0F
+		_emit 0x6F
+		_emit 0x5C
+		_emit 0x0E
+		_emit 0x20
+		_emit 0xF3                    ; movdqu xmm4, [esi+ecx+48]
+		_emit 0x0F
+		_emit 0x6F
+		_emit 0x64
+		_emit 0x0E
+		_emit 0x30
+		_emit 0x66                    ; pand xmm0, xmm2
+		_emit 0x0F
+		_emit 0xDB
+		_emit 0xC2
+		_emit 0x66                    ; pand xmm3, xmm4
+		_emit 0x0F
+		_emit 0xDB
+		_emit 0xDC
+		_emit 0x66                    ; pand xmm0, xmm3
+		_emit 0x0F
+		_emit 0xDB
+		_emit 0xC3
+		_emit 0x66                    ; pcmpeqb xmm0, xmm1
+		_emit 0x0F
+		_emit 0x74
+		_emit 0xC1
+		_emit 0x66                    ; pmovmskb eax, xmm0
+		_emit 0x0F
+		_emit 0xD7
+		_emit 0xC0
+		cmp     eax, 0FFFFh           ; all 64 bytes == 0xFF ?
+		jne     nff_sse               ; no: find it 16 bytes at a time
+		add     ecx, 64
+		jmp     nff_64
+	nff_sse:
+		lea     eax, [ecx+16]
+		cmp     eax, edx              ; j+16 > len ?
+		ja      nff_tail
+		_emit 0xF3                    ; movdqu xmm0, [esi+ecx]
+		_emit 0x0F
+		_emit 0x6F
+		_emit 0x04
+		_emit 0x0E
+		_emit 0x66                    ; pcmpeqb xmm0, xmm1
+		_emit 0x0F
+		_emit 0x74
+		_emit 0xC1
+		_emit 0x66                    ; pmovmskb eax, xmm0
+		_emit 0x0F
+		_emit 0xD7
+		_emit 0xC0
+		cmp     eax, 0FFFFh           ; all 16 bytes == 0xFF ?
+		jne     nff_tail
+		add     ecx, 16
+		jmp     nff_sse
+	nff_tail:
+		cmp     ecx, edx
+		jae     nff_none
+	nff_blp:
+		mov     al, [esi+ecx]
+		cmp     al, 0FFh
+		jne     nff_done
+		inc     ecx
+		cmp     ecx, edx
+		jb      nff_blp
+	nff_none:
+		mov     ecx, edx              ; return len (all 0xFF)
+	nff_done:
+		mov     result, ecx
+		pop     esi
+	}
+	return result;
+#else
+	DWORD j = 0;
+	const uint64_t *q = (const uint64_t *)p;
+	for (; j + 8 <= len; j += 8)
+		if (q[j >> 3] != 0xFFFFFFFFFFFFFFFFULL)
+			break;
+	for (; j < len; j++)
+		if (p[j] != 0xFF)
+			return j;
+	return len;
+#endif
+}
+#endif /* VRAM_SELFHEAL_FASTSCAN */
 
 /* Forward a single dirty page to CVIDC, then refresh the shadow.
  * Width is WORD in text mode (a 2-byte attr+char cell), BYTE otherwise. */
@@ -479,6 +624,29 @@ static void sync_one_page(DWORD gpa, PBYTE shadow, PBYTE vram,
          * VRAM_GRAPHICS_SELFHEAL=0 forces shadow-diff everywhere. */
         use_selfheal = VRAM_GRAPHICS_SELFHEAL && getVramPerPlane();
 
+#if VRAM_SELFHEAL_FASTSCAN
+        if (use_selfheal) {
+            /* forward every byte != 0xFF (written since the last 0xFF reset)
+             * and reset just the qwords that held one.  scan_first_nonFF skips
+             * the clean stretches (SSE2). */
+            DWORD   off = 0, b, e;
+            for (;;) {
+                off += scan_first_nonFF(vram + off, scan_size - off);
+                if (off >= scan_size) break;
+                b = off & ~7u;                         /* its qword */
+                e = b + 8;
+                if (e > scan_size) e = scan_size;
+                for (; b < e; b++) {
+                    if (vram[b] != 0xFF) {
+                        (*write_b)((PBYTE)gpa + b, vram[b]);
+                        vram[b] = 0xFF;
+                    }
+                }
+                page_changed = TRUE;
+                off = e;
+            }
+        } else
+#endif
         if (use_selfheal) {
             /* forward every byte != 0xFF (written since the last 0xFF reset);
              * the page is reset to 0xFF below. */
@@ -519,8 +687,9 @@ static void sync_one_page(DWORD gpa, PBYTE shadow, PBYTE vram,
         memcpy(shadow, vram, scan_size);
     } else if (use_selfheal) {
         /* Consumed-marker reset (only touch pages that actually changed, so
-         * idle frames stay cheap).  Self-heals CVIDC on the next blit. */
-        if (page_changed) memset(vram, 0xFF, scan_size);
+         * idle frames stay cheap).  Self-heals CVIDC on the next blit.
+         * VRAM_SELFHEAL_FASTSCAN already reset the written qwords. */
+        if (page_changed && !VRAM_SELFHEAL_FASTSCAN) memset(vram, 0xFF, scan_size);
     } else {
         memcpy(shadow, vram, scan_size);   /* non-destructive: keep VRAM intact */
     }
@@ -635,7 +804,11 @@ GLOBAL VOID haxm_sync_vram(VOID)
          * query on those syncs so the dirty bits stay cleared/consistent. */
         static DWORD s_sync_count = 0;
         BOOL force_full = (++s_sync_count % VRAM_BITMAP_FULLSCAN_EVERY) == 0;
-        if (vram_resize_bitmap(vram_size) && vram_shadow_primed) {
+        /* Self-heal graphics: a full 0xFF scan is cheaper than the query
+         * (VRAM_SELFHEAL_FASTSCAN), so don't ask. */
+        BOOL skip_query = VRAM_SELFHEAL_FASTSCAN && VRAM_GRAPHICS_SELFHEAL &&
+                          mode_type != TEXT && getVramPerPlane();
+        if (!skip_query && vram_resize_bitmap(vram_size) && vram_shadow_primed) {
             have_bitmap = hyperv_query_dirty((uint64_t)gvi_pc_low_regen,
                                              (uint64_t)vram_size,
                                              vram_dirty_bitmap,
