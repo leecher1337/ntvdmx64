@@ -290,6 +290,36 @@ static struct hax_tunnel *tunnel;
 static PBYTE iobuf;
 struct vcpu_state_t state ={0};
 
+/* Real-mode segment attribute fix-up.  A real CPU loads
+ * only selector+base on a real-mode segment load; the cached attributes stay.
+ * DOSX leaves FS/GS null in protected mode (unusable / not present) and that
+ * survived the switch back to real mode -- a later `mov fs,ax` / `[fs:46Ch]`
+ * then faulted forever (VGABENCH/TICKTEST livelock, confirmed on WHP).  While
+ * CR0.PE=0 give such a segment normal real-mode attributes and limit; present
+ * code/data segments are left alone, so unreal mode keeps its big limit.
+ * Applied on every HAX_VCPU_SET_REGS (HAXM_SET_REGS). */
+static void rm_fix_seg(segment_desc_t *seg, uint32 good)
+{
+    if ((seg->ar & 0x80) && (seg->ar & 0x10) && !(seg->ar & 0x10000))
+        return;                                   /* usable present code/data: keep */
+    seg->ar    = good;
+    seg->limit = 0xFFFF;
+}
+
+static void rm_fix_segs(void)
+{
+    if (state._cr0 & 1)
+        return;                                   /* protected / V86: descriptors rule */
+    rm_fix_seg(&state._cs, 0x9B);
+    rm_fix_seg(&state._ss, 0x93);
+    rm_fix_seg(&state._ds, 0x93);
+    rm_fix_seg(&state._es, 0x93);
+    rm_fix_seg(&state._fs, 0x93);
+    rm_fix_seg(&state._gs, 0x93);
+}
+#define HAXM_SET_REGS() \
+    (rm_fix_segs(), DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL))
+
 /* sas.c HAXM_MODEX_LATCH_TRAP: arm the latch trap only for real/V86-mode code.
  * Uses the last fetched state (slow exits, MMIO_DONE); a stale value only
  * delays the switch until the next such exit. */
@@ -733,7 +763,7 @@ static void haxm_adlib_delay_collapse(void)
         for (k = 1; k < n; k++)
             EventVdmIo();                       /* iobuf[0] = latest status */
         state._rip += (uint64)(n - 1);
-        DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+        HAXM_SET_REGS();
         return;
     }
 
@@ -768,7 +798,7 @@ static void haxm_adlib_delay_collapse(void)
         /* test ebx,ebx with ebx=0: ZF=PF=1, SF=OF=CF=0 (AF undefined) */
         state._rflags = (state._rflags & ~0x8C5ull) | 0x44;
         state._rip += 4;                        /* 85 DB 7F xx */
-        DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+        HAXM_SET_REGS();
     }
 }
 #endif
@@ -1656,7 +1686,7 @@ Return Value:
     ContinueExecution = TRUE;
 
     // Load Context into HAXM CPU
-    if (!DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL))
+    if (!HAXM_SET_REGS())
         haxmvm_panic("HAXM cannot setup CPU state");
 
 
@@ -1716,7 +1746,7 @@ Return Value:
         {
             if (DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL) &&
                 vram_interp_run() &&
-                !DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL))
+                !HAXM_SET_REGS())
                 haxmvm_panic("HAXM cannot set CPU state (VRAM interpreter)");
             continue;
         }
@@ -1892,7 +1922,7 @@ Return Value:
             haxmvm_panic("hypervisor is panicked!!!  Reason: %s   CS:IP %04X:%04X SP:%04X BP:%08X CR0:%04X",
                 name_vmx_exit(tunnel->_exit_reason), getCS(), getIP(), getSP(), getBP(), getCR0());
 #endif
-            DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+            HAXM_SET_REGS();
             break;
 
         case HAX_EXIT_IO:
@@ -1908,7 +1938,7 @@ Return Value:
             else
                 EventVdmIo();
             HAXM_VGA_IO_DONE(tunnel->io._port, tunnel->io._direction);
-            DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+            HAXM_SET_REGS();
             break;
 
         case HAX_EXIT_FAST_MMIO:
@@ -1925,7 +1955,7 @@ Return Value:
 
         case HAX_EXIT_PAGEFAULT:
             EventVdmMemAccess();
-            DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+            HAXM_SET_REGS();
             break;
 
         case HAX_EXIT_DEBUG:
@@ -1947,7 +1977,7 @@ Return Value:
                 iobuf = tmp;
                 check_I();
             }
-            DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+            HAXM_SET_REGS();
             break;
         }
         case HAX_EXIT_NMI:
@@ -1958,7 +1988,7 @@ Return Value:
             {
                 state._rip += 3;
                 EventVdmBop();
-                DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+                HAXM_SET_REGS();
                 break;
             }
 #ifdef HOOK_INTS
@@ -1968,7 +1998,7 @@ Return Value:
                 if (host_swint_hook(iobuf[0] == 0xCC?3:(iobuf[0] == 0xCE?4:iobuf[1])))
                 {
                     /* Interrupt processed by user defined handler */
-                    DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+                    HAXM_SET_REGS();
                     break;
                 }
             }
@@ -2000,7 +2030,7 @@ Return Value:
             }
 			if (ret)
 			{
-				DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
+				HAXM_SET_REGS();
 			}
 			else 
 			{
@@ -2380,7 +2410,7 @@ void hax_handle_fastmmio(struct hax_fastmmio *hft)
         }
         if (bHandled)
         {
-            if (!DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL));
+            if (!HAXM_SET_REGS());
             return;
         }
     }

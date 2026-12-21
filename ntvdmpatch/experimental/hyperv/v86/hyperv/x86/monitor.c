@@ -377,11 +377,41 @@ static const WHV_REGISTER_NAME k_SegNames[] = {
 };
 #define K_SEG_COUNT (sizeof(k_SegNames) / sizeof(k_SegNames[0]))
 
+/* Real-mode segment attribute fix-up.  A real CPU loads
+ * only selector+base on a real-mode segment load; the cached attributes stay.
+ * DOSX leaves FS/GS null in protected mode, whose cached attributes are "not
+ * present", and they survived the switch back to real mode -- a later
+ * `mov fs,ax` / `[fs:46Ch]` then faulted forever on WHP (VGABENCH/TICKTEST
+ * livelock).  While CR0.PE=0 give such a segment normal real-mode attributes
+ * and limit; present code/data segments are left alone, so unreal mode keeps
+ * its big limit. */
+static void rm_fix_seg(segment_desc_t *seg, USHORT good)
+{
+    if ((seg->ar & 0x80) && (seg->ar & 0x10))
+        return;                                   /* present code/data: keep */
+    seg->ar    = good;
+    seg->limit = 0xFFFF;   /* unusable segment's limit is meaningless (WHP reports
+                            * FFFFFFFF, invalid without G) -> plain real-mode limit */
+}
+
+static void rm_fix_segs(void)
+{
+    if (state._cr0 & 1)
+        return;                                   /* protected / V86: descriptors rule */
+    rm_fix_seg(&state._cs, 0x9B);
+    rm_fix_seg(&state._ss, 0x93);
+    rm_fix_seg(&state._ds, 0x93);
+    rm_fix_seg(&state._es, 0x93);
+    rm_fix_seg(&state._fs, 0x93);
+    rm_fix_seg(&state._gs, 0x93);
+}
+
 static void push_segs(void)
 {
     WHV_REGISTER_VALUE v[K_SEG_COUNT] = {0};
     HRESULT hr;
     int i = 0;
+    rm_fix_segs();
     segment_to_whv(&state._cs,  &v[i++].Segment);
     segment_to_whv(&state._ss,  &v[i++].Segment);
     segment_to_whv(&state._ds,  &v[i++].Segment);
@@ -645,6 +675,7 @@ static void push_all(void)
     v[i++].Reg64 = state._rip;
     v[i++].Reg64 = state._rflags;
     /* Segments */
+    rm_fix_segs();
     segment_to_whv(&state._cs,  &v[i++].Segment);
     segment_to_whv(&state._ss,  &v[i++].Segment);
     segment_to_whv(&state._ds,  &v[i++].Segment);
