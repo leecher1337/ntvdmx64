@@ -1,10 +1,10 @@
 Index: nt/private/mvdm/softpc.new/base/video/gfx_updt.c
 ===================================================================
-2436a2437,2439
+2442a2443,2445
 > #ifdef NTVDM
 > 	return FALSE;
 > #endif 
-2620c2623,2625
+2626c2629,2631
 < 
 ---
 > #ifdef NTVDM

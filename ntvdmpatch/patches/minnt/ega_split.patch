@@ -1,6 +1,6 @@
 --- NT4\private\mvdm\softpc.new\base\video\gfx_updt.c
 +++ nt\private\mvdm\softpc.new\base\video\gfx_updt.c
-2285c2285,2295
+2291c2291,2301
 <                                 (*paint_screen)( ht1*opl, 0, ht1, bpl, 1);
 ---
 >                                 /* The split line's visible part is entirely
@@ -14,7 +14,7 @@
 >                                  * below and the incremental path's
 >                                  * EGA_PLANE_DISP_SIZE-left_over. */
 >                                 (*paint_screen)( get_screen_start()+ht1*opl, 0, ht1, bpl, 1);
-2317c2327,2335
+2323c2333,2341
 <                         next1 = search_video_copy(ht1,get_screen_height(),wrapped_bytes>>2);
 ---
 >                         /* Post-wrap region starts at line ht1+1, NOT ht1: line

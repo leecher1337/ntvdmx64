@@ -588,6 +588,26 @@ static DWORD scan_first_diff(const BYTE *a, const BYTE *b, DWORD len)
 static BOOL     s_vram_trapped  = FALSE;
 static sys_addr s_vram_map_lo   = 0;
 static DWORD    s_vram_map_size = 0;
+static BOOL     s_vram_trap_planar = FALSE;  /* trapped for a planar mode / strategy 3, not just HAXM_MODEX_LATCH_TRAP */
+
+/* HAXM_MODEX_LATCH_TRAP: also trap A0000 in a 256-colour mode (13h / Mode-X)
+ * while the guest has a VGA latch/ALU state selected -- write mode 1-3,
+ * set/reset, ALU function/rotate, bit mask != 0xFF or read mode 1 (vga_prts.c
+ * getVramLatchTrap).  The flat-buffer replay only reproduces plain write-mode-0
+ * stores, so e.g. Wolf3D's write-mode-1 latch tile copy from the back page to
+ * the visible page never showed up (signon/detection screen looped forever).
+ * Only armed while such a state is selected, so plain Mode-X renderers stay on
+ * the fast flat path; re-evaluated right after every VGA register write
+ * (monitor.c) so the switch happens before the guest's next VRAM access.
+ * Real/V86 mode only (last fetched CR0/EFLAGS, monitor.c haxm_guest_in_pm):
+ * DOOM under DOS/4GW selects a latch state too, and trapping its flat Mode-Y
+ * renderer would cost an exit per VRAM access.  Mirrors hyperv/x86/sas.c
+ * WHP_MODEX_LATCH_TRAP.  Set 0 for A/B. */
+#ifndef HAXM_MODEX_LATCH_TRAP
+#define HAXM_MODEX_LATCH_TRAP 1
+#endif
+extern int getVramLatchTrap(void);   /* vga_prts.c: 256-colour latch/ALU state selected */
+extern int haxm_guest_in_pm(void);   /* monitor.c: CR0.PE && !EFLAGS.VM (last fetched state) */
 
 /* Runtime video strategy: 1 = fast flat aperture + selective trap (default), 3 =
  * full-CVIDC (FAULTISMMIO-trap the WHOLE aperture, every touch -> CVIDC, like
@@ -598,6 +618,30 @@ int             g_video_strategy = 1;
 
 static BOOL vram_is_trapped(void) { return s_vram_trapped; }
 GLOBAL BOOL haxm_vram_is_trapped(VOID) { return s_vram_trapped; }   /* monitor.c VRAM interpreter */
+
+/* End of a HAXM_MODEX_LATCH_TRAP window.  Every trapped access already went
+ * through CVIDC, but sas_PW8/16/32 also mirror each stored value into the flat
+ * buffer and the shadow (VIDEO_STRATEGY 1 read-back).  The flat path would
+ * replay those bytes as plain write-mode-0 stores under whatever Map-Mask is
+ * current -- a write-mode-1 tile copy came back as every byte written to all
+ * four planes (4-pixel-wide "chunky" output, seen on WHP).  Make the flat
+ * buffer look already-synced instead.  Mirrors hyperv/x86/sas.c. */
+static void vram_rebaseline_after_latch_trap(void)
+{
+    DWORD vram_size;
+    PBYTE vram;
+
+    if (gvi_pc_high_regen < gvi_pc_low_regen) return;
+    vram_size = gvi_pc_high_regen - gvi_pc_low_regen + 1;
+    if (vram_size > 0x20000) vram_size = 0x20000;   /* shadow allocation size */
+    vram      = (PBYTE)getPtrToPhysAddrByte(gvi_pc_low_regen);
+    if (getModeType() != TEXT && getVramPerPlane()) {
+        memset(vram, 0xFF, vram_size);                  /* self-heal: 0xFF = consumed */
+        memset((PBYTE)haxm_videocmp_copy, 0xFF, vram_size);
+    } else {
+        memcpy((PBYTE)haxm_videocmp_copy, vram, vram_size);  /* shadow-diff: no change */
+    }
+}
 
 /* Issue HAX_VM_IOCTL_SET_RAM for the regen aperture: FAULTISMMIO (per-access
  * trap) when `trap`, else flat R/W RAM.  Same pa/size/va either way. */
@@ -634,8 +678,11 @@ static void vram_apply_mapping(sys_addr lo, DWORD size, BOOL force)
     /* g_haxm_faultismmio_supported (monitor.c) is FALSE on drivers that lack
      * the SET_RAM FAULTISMMIO fix -- asking those to trap BSODs the machine,
      * so we stay flat (Keen garbled but safe) and warn during init instead. */
-    BOOL want_trap = HAXM_EGA_TRAP && g_haxm_faultismmio_supported &&
-                     (getVramPlanarTrap() || g_video_strategy == 3);
+    BOOL want_planar = HAXM_EGA_TRAP && g_haxm_faultismmio_supported &&
+                       (getVramPlanarTrap() || g_video_strategy == 3);
+    BOOL want_trap   = want_planar ||
+                       (HAXM_EGA_TRAP && HAXM_MODEX_LATCH_TRAP && g_haxm_faultismmio_supported &&
+                        !haxm_guest_in_pm() && getVramLatchTrap());
 
     if (size == 0) return;
     if (!force && lo == s_vram_map_lo && size == s_vram_map_size &&
@@ -687,9 +734,15 @@ static void vram_apply_mapping(sys_addr lo, DWORD size, BOOL force)
         if (hi > flat_lo)
             vram_set_ram(flat_lo, (DWORD)(hi - flat_lo), FALSE); /* B8000..BFFFF (or all): flat */
     }
+    /* A latch-only trap just ended on the same region: CVIDC is current, keep
+     * the flat path from replaying the mirrored bytes. */
+    if (!want_trap && s_vram_trapped && !s_vram_trap_planar && !force &&
+        lo == s_vram_map_lo && size == s_vram_map_size)
+        vram_rebaseline_after_latch_trap();
     s_vram_map_lo   = lo;
     s_vram_map_size = size;
     s_vram_trapped  = want_trap;
+    s_vram_trap_planar = want_trap && want_planar;
     if (want_trap)
         g_vram_backing_stale = 1;   /* (re)prime the flat-read backing on connect */
 }

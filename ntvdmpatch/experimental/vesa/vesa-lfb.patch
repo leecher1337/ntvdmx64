@@ -206,7 +206,7 @@
 > #ifdef V7VGA
 > #include "vesa.h"
 > #endif /* V7VGA */
-3816a3820,3836
+3822a3826,3842
 > #ifdef V7VGA
 >         /*
 >          * set_framebuffer_vesa_mode() already installed vesa_update(), the
@@ -517,7 +517,7 @@
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
 71a72
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-798a800,820
+851a853,873
 > 		if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS)
 > 		{
 > 			s_vram_last_blit = now;

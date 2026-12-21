@@ -144,6 +144,7 @@ static int port_is_video(unsigned port)
 
 extern int ErrorDialogBox(char *message, char *Edit, DWORD dwOptions);
 extern GLOBAL VOID haxm_sync_vram(VOID);
+extern GLOBAL VOID haxm_vram_reeval_trap(VOID);  /* sas.c: re-evaluate the A0000 trap now */
 extern BOOL host_hwint_hook IPT1(IS32, int_no);
 extern BOOL host_swint_hook IPT1(IS32, int_no);
 extern BOOL host_exint_hook IPT2(IS32, exp_no, IS32, error_code);
@@ -288,6 +289,21 @@ BOOL haxm_query_dirty(uint64_t gpa, uint64_t size, uint64_t *bitmap, DWORD qword
 static struct hax_tunnel *tunnel;
 static PBYTE iobuf;
 struct vcpu_state_t state ={0};
+
+/* sas.c HAXM_MODEX_LATCH_TRAP: arm the latch trap only for real/V86-mode code.
+ * Uses the last fetched state (slow exits, MMIO_DONE); a stale value only
+ * delays the switch until the next such exit. */
+int haxm_guest_in_pm(void)
+{
+    return (state._cr0 & 1u) && !(state._eflags & 0x20000u);
+}
+
+/* After a guest write to a VGA register (3C0-3CF) the latch/ALU state may have
+ * changed: re-evaluate the trap now, before the guest's next VRAM access.  The
+ * I/O fast path syncs BEFORE EventVdmIo applies the OUT, so without this the
+ * trap would arm one exit late -- after a whole flat latch copy. */
+#define HAXM_VGA_IO_DONE(port, dir) \
+    do { if ((dir) == HAX_EXIT_IO_OUT && (port) >= 0x3C0 && (port) <= 0x3CF) haxm_vram_reeval_trap(); } while (0)
 
 // [LATER]  how do you prevent a struct from straddling a page boundary?
 VDM_TIB VdmTib;
@@ -788,7 +804,6 @@ static void haxm_adlib_delay_collapse(void)
 
 #if HAXM_VRAM_INTERP
 extern GLOBAL BOOL haxm_vram_is_trapped(VOID);   /* sas.c */
-extern GLOBAL VOID haxm_vram_reeval_trap(VOID);  /* sas.c */
 
 BOOL g_haxm_mmio_done_exit = FALSE;     /* driver has HAX_CAP_MMIO_DONE_EXIT */
 
@@ -1777,6 +1792,7 @@ Return Value:
                 EventVdmStringIo();
             else
                 EventVdmIo();
+            HAXM_VGA_IO_DONE(tunnel->io._port, tunnel->io._direction);
 #if HAXM_ADLIB_DELAY_COLLAPSE
             if (!(tunnel->io._flags & 1) && tunnel->io._size == 1 &&
                 tunnel->io._direction == HAX_EXIT_IO_IN &&
@@ -1891,6 +1907,7 @@ Return Value:
                 EventVdmStringIo();
             else
                 EventVdmIo();
+            HAXM_VGA_IO_DONE(tunnel->io._port, tunnel->io._direction);
             DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL);
             break;
 

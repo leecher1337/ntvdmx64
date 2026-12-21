@@ -418,7 +418,7 @@
 > extern void vdd_capture_init(void); /* nt_vddcap.c: raw-VDD-pointer fault-and-emulate fallback
 >                                       * for when vddmem0 (CCPU-only, and Win7-only in practice)
 >                                       * isn't in play -- always the case for HAXM. */
-1206a1210,1213
+1259a1263,1266
 > 
 > 	/* vddmem0's zero-page trick is CCPU-only and never attempted here, so
 > 	 * VddZeroPageActive is always FALSE for HAXM -- this always arms. */

@@ -40,29 +40,47 @@
 >                 current_paint_alignment = get_screen_start() & 3;
 1930a1957
 >                 current_paint_alignment = 0;
-2201a2229,2234
+2042,2043c2069,2073
+<                         start_line = ((getVideodirty_low()<<2) - get_screen_start())/opl;
+<                         end_line = ((getVideodirty_high()<<2) - get_screen_start())/opl + 1;  /* changed from +2, but I'm not happy. WJG 24/5/89 */
+---
+>                         /* (IS32): with CPU_40_STYLE the dirty accessors return IU32, so a dirty mark below
+>                          * screen_start made this unsigned -> huge start_line -> the incremental paint was
+>                          * skipped and clear_dirty() dropped the marks (Wolf3D menu frozen on page 8200) */
+>                         start_line = (((IS32)getVideodirty_low()<<2) - get_screen_start())/opl;
+>                         end_line = (((IS32)getVideodirty_high()<<2) - get_screen_start())/opl + 1;  /* changed from +2, but I'm not happy. WJG 24/5/89 */
+2176,2177c2206,2210
+<                         start_line = ((getVideodirty_low()<<2) - get_screen_start())/opl;
+<                         end_line = ((getVideodirty_high()<<2) - get_screen_start())/opl + 1;  /* changed from +2, but I'm not happy. WJG 24/5/89 */
+---
+>                         /* (IS32): with CPU_40_STYLE the dirty accessors return IU32, so a dirty mark below
+>                          * screen_start made this unsigned -> huge start_line -> the incremental paint was
+>                          * skipped and clear_dirty() dropped the marks (Wolf3D menu frozen on page 8200) */
+>                         start_line = (((IS32)getVideodirty_low()<<2) - get_screen_start())/opl;
+>                         end_line = (((IS32)getVideodirty_high()<<2) - get_screen_start())/opl + 1;  /* changed from +2, but I'm not happy. WJG 24/5/89 */
+2201a2235,2240
 >                                 /* For non-aligned screen_start (Keen-style byte scroll),
 >                                  * the dirty marks lose the low 2 bits via >>2; restore
 >                                  * them here. See current_paint_alignment declaration for
 >                                  * full rationale. ega_graph_update has no separate lower
 >                                  * half — all records are upper-style. */
 >                                 current_paint_alignment = (get_screen_start() + start_line*opl) & 3;
-2202a2236
+2202a2242
 >                                 current_paint_alignment = 0;
-2284a2319,2320
+2284a2325,2326
 >                         /* See current_paint_alignment declaration for rationale. */
 >                         current_paint_alignment = get_screen_start() & 3;
-2300c2336,2338
+2300c2342,2344
 <                          * now do wrapped area
 ---
 >                          * now do wrapped area: post-wrap section begins at
 >                          * memory byte `wrapped_bytes` from the start of the
 >                          * plane, alignment depends on those bytes mod 4.
-2302a2341
+2302a2347
 >                         current_paint_alignment = wrapped_bytes & 3;
-2303a2343
+2303a2349
 >                         current_paint_alignment = 0;
-2306a2347
+2306a2353
 >                         current_paint_alignment = get_screen_start() & 3;
-2307a2349
+2307a2355
 >                         current_paint_alignment = 0;
