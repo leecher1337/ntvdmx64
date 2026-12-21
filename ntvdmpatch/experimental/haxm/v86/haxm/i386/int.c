@@ -191,6 +191,9 @@ EarlyExit:
 
 
 
+/* nt_sbstream.c: SB IRQ latency statistics (NTVDM_SB_STATS), cheap no-op otherwise */
+VOID SbStreamNoteInject(ULONG vector);
+
 VOID
 DispatchInterrupts(
     )
@@ -245,8 +248,10 @@ Notes:
 			ULONG IretHookAddress = 0L;
 		    int InterruptNumber = ica_intack(&IretHookAddress);
 
-			if (InterruptNumber != -1)
+			if (InterruptNumber != -1) {
 				DeviceIoControl(hVCPU, HAX_VCPU_IOCTL_INTERRUPT, &InterruptNumber, sizeof(InterruptNumber), NULL, 0, &bytes, NULL);
+				SbStreamNoteInject((ULONG)InterruptNumber);
+			}
 		}
 		*pNtVDMState &= ~VDM_INT_HARDWARE;
     }
@@ -313,6 +318,7 @@ Return Value:
     if (InterruptNumber == -1) { // skip spurious ints
         return;
         }
+    SbStreamNoteInject((ULONG)InterruptNumber);
 
 	/* host_swint_hook() in CCPU -> Software INT hooks --> VdmInstallSoftwareIntHandler(DpmiSwIntHandler); in DPMI32
 	 * Dieser handler ersetzt die normale Interrupbehandlung, wenn ausgefuehrt!

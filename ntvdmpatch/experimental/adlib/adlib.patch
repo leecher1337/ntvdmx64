@@ -38,6 +38,138 @@
 > 
 834a859
 > 	case ADLIB_DATA_PORT+2:
+--- NT4\private\mvdm\softpc.new\host\src\nt_sbdsp.c
++++ nt\private\mvdm\softpc.new\host\src\nt_sbdsp.c
+26a27,47
+> //
+> // DOSBox-style DSP DMA engine (nt_sbstream.c). When SbStreamEnabled()
+> // returns TRUE it handles all DSP DMA output and the code below only
+> // parses commands; otherwise the original NT engine is used.
+> //
+> 
+> BOOL SbStreamEnabled(VOID);
+> BOOL SbStreamActive(VOID);
+> VOID SbStreamStart(BOOL autoInit, BOOL highSpeed);
+> VOID SbStreamSilence(ULONG length);
+> VOID SbStreamPause(BOOL pause);
+> VOID SbStreamExitAuto(VOID);
+> VOID SbStreamReset(VOID);
+> VOID SbStreamSpeaker(BOOL on);
+> VOID SbStreamAckIrq(VOID);
+> VOID SbStreamRaiseIrq(VOID);
+> VOID SbStreamTerminate(VOID);
+> VOID SbStreamUnknownCmd(BYTE cmd);
+> 
+> #define DSP_WRITE_SILENCE   0x80    // output silence block (8-bit length)
+> 
+172c193,195
+<     DirectModeSingleByteWrite
+---
+>     DirectModeSingleByteWrite,
+>     SilenceFirstByte,
+>     SilenceSecondByte
+513a537
+>     SbStreamTerminate();
+570a595,600
+> 
+>     //
+>     // Reading 2xEh acknowledges the 8-bit DMA interrupt.
+>     //
+> 
+>     SbStreamAckIrq();
+770a801,805
+>         if (SbStreamEnabled()) {
+>             DisplaySbMode(DISPLAY_SINGLE);
+>             SbStreamStart(FALSE, FALSE);
+>             break;
+>         }
+796a832,841
+>     case SilenceFirstByte:
+>         blockSize = (DWORD)data;
+>         DSPWriteState = SilenceSecondByte;
+>         break;
+> 
+>     case SilenceSecondByte:
+>         DSPWriteState = WriteCommand;
+>         SbStreamSilence(blockSize + (((DWORD)data) << 8));
+>         break;
+> 
+903a949,952
+>         if (SbStreamEnabled()) {
+>             SbStreamRaiseIrq();
+>             break;
+>         }
+928a978,981
+>         if (SbStreamEnabled()) {
+>             SbStreamPause(TRUE);
+>             break;
+>         }
+933a987,990
+>         if (SbStreamEnabled()) {
+>             SbStreamPause(FALSE);
+>             break;
+>         }
+938a996,999
+>         if (SbStreamEnabled()) {
+>             SbStreamExitAuto();
+>             break;
+>         }
+951a1013,1016
+>         if (SbStreamEnabled()) {
+>             SbStreamStart(FALSE, TRUE);
+>             break;
+>         }
+961a1027,1031
+>         if (SbStreamEnabled()) {
+>             DisplaySbMode(DISPLAY_AUTO);
+>             SbStreamStart(TRUE, FALSE);
+>             break;
+>         }
+991a1062,1065
+>         if (SbStreamEnabled()) {
+>             SbStreamStart(TRUE, TRUE);
+>             break;
+>         }
+999a1074,1082
+>     case DSP_WRITE_SILENCE:
+>         if (SbStreamEnabled()) {
+>             dprintf2(("Cmd- DSP silence"));
+>             DSPWriteState = SilenceFirstByte;
+>             break;
+>         }
+>         dprintf2(("Unrecognized DSP command %2X", command));
+>         break;
+> 
+1000a1084
+>         SbStreamUnknownCmd(command);
+1027a1112,1130
+>     if (SbStreamEnabled()) {
+> 
+>         //
+>         // New engine: stop the transfer, no thread to tear down.
+>         //
+> 
+>         SbStreamReset();
+>         bExitDMAThread = FALSE;
+>         DspMode = None;
+>         SBBlockSize = 0x7ff;
+>         bDspPaused = FALSE;
+>         bDspReset = FALSE;
+>         DSPReadState = Reset;
+>         DSPWriteState = WriteCommand;
+>         SbAnswerDMAPosition = FALSE;
+>         bHighSpeedMode = FALSE;
+>         return;
+>     }
+> 
+1527a1631,1632
+>     SbStreamSpeaker(On);
+> 
+2182a2288,2291
+> 
+>     if (SbStreamActive()) {
+>         return;                 // DMA registers are updated live
+>     }
 --- NT4\private\mvdm\softpc.new\host\src\nt_sbfm.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sbfm.c
 19a20
@@ -91,6 +223,53 @@
 > 			DirectSoundFinal(m_pDS);
 > 			m_pDS = NULL;
 > 		}
+--- NT4\private\mvdm\softpc.new\host\src\nt_sbmxr.c
++++ nt\private\mvdm\softpc.new\host\src\nt_sbmxr.c
+22a23,26
+> VOID SbStreamSetMixer(BYTE master, BYTE voice);
+> BOOL FmSetVolume(void *pFm, BYTE ubLeftVolume, BYTE ubRightVolume);
+> static void MixerApplyFmGain(void);
+> 
+44c48,49
+<     MixerVoiceVolume
+---
+>     MixerVoiceVolume,
+>     MixerUnknown           // register not on the CT1335 (e.g. SB Pro 04h/22h/0Eh)
+133a139,147
+>     default:
+>         //
+>         // Unknown register (e.g. SB Pro voice L/R 04h): must not keep the
+>         // previous selection, or the following data write lands on it --
+>         // now that the volumes act as gain, an SB Pro "left only" value
+>         // could mute the voice or master volume.
+>         //
+>         MixerState = MixerUnknown;
+>         break;
+236a251,252
+>     SbStreamSetMixer(MixerSettings.MasterVolume, MixerSettings.VoiceVolume);
+>     MixerApplyFmGain();                             // master scales FM too
+271a288
+>     SbStreamSetMixer(MixerSettings.MasterVolume, MixerSettings.VoiceVolume);
+314a332
+>     MixerApplyFmGain();
+329a348,364
+> //
+> // FM emulator (nt_sbfmemu.c): software gain from the mixer FM and master
+> // registers. Reset level 4 = unity (a plain SB 2.0 has no mixer), lower
+> // levels attenuate linearly, level 0 mutes, higher levels stay at unity --
+> // the same mapping as the DSP stream (SbStreamSetMixer).
+> //
+> static void
+> MixerApplyFmGain(
+>     void
+>     )
+> {
+>     ULONG f = (MixerSettings.FMVolume >> 1) & 7;
+>     ULONG m = (MixerSettings.MasterVolume >> 1) & 7;
+>     ULONG g = ((f >= 4 ? 256 : f * 64) * (m >= 4 ? 256 : m * 64)) >> 8;
+> 
+>     FmSetVolume(NULL, (BYTE)(g >= 256 ? 255 : g), (BYTE)(g >= 256 ? 255 : g));
+> }
 --- NT4\private\mvdm\softpc.new\host\inc\nt_sb.h
 +++ nt\private\mvdm\softpc.new\host\inc\nt_sb.h
 33a34,37
@@ -98,21 +277,23 @@
 > typedef MMRESULT (WINAPI* TIMESETEVENTPROC)(UINT, UINT, LPTIMECALLBACK, DWORD, UINT);
 > typedef MMRESULT (WINAPI* TIMEGETTIMEPROC)(VOID);
 > 
-58a63,67
-> 
+59a64,68
 > extern TIMEKILLEVENTPROC        timeKillEventProc;
 > extern TIMESETEVENTPROC         timeSetEventProc;
 > extern TIMEGETTIMEPROC          timeGetTimeProc;
 > 
-202a212,216
-> VOID
-> FMRegisterSelectWord(
+> 
+199a209,213
 >     BYTE data
 >     );
 > 
+> VOID
+> FMRegisterSelectWord(
 --- NT4\private\mvdm\softpc.new\host\src\sources.inc
 +++ nt\private\mvdm\softpc.new\host\src\sources.inc
-95a96,98
+94a95
+>     ..\nt_sbstream.c   \
+95a97,99
 >     ..\nt_sbfmemu.c    \
 >     ..\nt_sbfmwave.c   \
 >     ..\nt_sbds.c       \

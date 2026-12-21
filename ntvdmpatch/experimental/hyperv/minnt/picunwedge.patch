@@ -1,6 +1,6 @@
 --- NT4\private\mvdm\softpc.new\base\system\ica.c
 +++ nt\private\mvdm\softpc.new\base\system\ica.c
-223a224,240
+223a224,326
 > /* WHP-only side-table: for each adapter, the line that most recently
 >  * *successfully* asserted via ica_interrupt_cpu (escaped the ica_cpu_int
 >  * gate).  Consumed by ica_accept to prefer the temporally-ordered raise
@@ -16,9 +16,95 @@
 >  * carry the symbol at all. */
 > #if defined(HAXM)
 > static IS32 g_ica_raised_line[2] = { -1, -1 };
+> 
+> #if defined(HAXM)
+> /* Timer-backlog yield (HAXM/WHP).  TimerGenerateMultipleInterrupts raises
+>  * IRQ0 with a count of all ticks accumulated since the last heartbeat; the
+>  * ticks are then accepted back-to-back (IRR bit 0 stays set while
+>  * ica_count[0] > 0) and every lower-priority line waits for the whole burst.
+>  * A real PIT never queues ticks, so a lower line would be serviced between
+>  * them.  BLOOD (IRQ0 ~960 Hz with music) had its SB IRQ5 held back 5-7 ms on
+>  * average -> the game refilled its DMA blocks too late -> choppy sound.
+>  * When IRQ0 is about to be accepted while further ticks are queued behind
+>  * it, accept another deliverable line first.  Env NTVDM_IRQ0_YIELD=0 off.
+>  * Restrictions -- every yield delays the IRQ0 EOI, and while it is pending
+>  * new heartbeat ticks go to EoiIntsPending, which TimerEoiHook drops on WHP;
+>  * so yields cost timer ticks.  SkyRoads (timer always behind on WHP) lost
+>  * ~20% of its 180 Hz ticks to the keyboard, which NTVDM re-raises ~165x/s
+>  * while a key is held, and slowed down:
+>  *  - never yield to IRQ1 (keyboard): ms latency is irrelevant there;
+>  *  - the line must already have waited ICA_YIELD_WAIT_US;
+>  *  - each line may go ahead at most once per ICA_YIELD_GAP_US (an SB DMA
+>  *    block is ~11 ms in BLOOD/DOOM, so one yield per block still fits);
+>  *  - at most ONE line per queued tick. */
+> #define ICA_YIELD_WAIT_US 1500
+> #define ICA_YIELD_GAP_US  8000
+> static LONGLONG g_ica_last_yield[8];    /* QPC of last yield per master line */
+> static int g_ica_irq0_yielded = 0;
+> static LONGLONG g_ica_irr_since[2][8];  /* QPC when IRR bit was set, 0 = n/a */
+> static LONGLONG g_ica_yield_wait = 0;   /* ICA_YIELD_WAIT_US in QPC ticks */
+> 
+> static LONGLONG ica_qpc(void)
+> {
+>     LARGE_INTEGER t;
+>     QueryPerformanceCounter(&t);
+>     return t.QuadPart;
+> }
+> 
+> /* Has the request on 'line' of the master (line 2: any slave line) been
+>  * pending for at least ICA_YIELD_WAIT_US? */
+> static int ica_line_waited(IU32 line)
+> {
+>     LONGLONG since = 0;
+>     IU32 i;
+> 
+>     static LONGLONG s_gap = 0;
+>     LONGLONG now;
+> 
+>     if (!g_ica_yield_wait) {
+>         LARGE_INTEGER f;
+>         QueryPerformanceFrequency(&f);
+>         g_ica_yield_wait = f.QuadPart * ICA_YIELD_WAIT_US / 1000000;
+>         if (!g_ica_yield_wait)
+>             g_ica_yield_wait = 1;
+>         s_gap = f.QuadPart * ICA_YIELD_GAP_US / 1000000;
+>     }
+>     if (line == 1)
+>         return 0;                       /* keyboard: never */
+>     now = ica_qpc();
+>     if (g_ica_last_yield[line] && now - g_ica_last_yield[line] < s_gap)
+>         return 0;
+>     if (line == 2) {
+>         for (i = 0; i < 8; i++) {
+>             LONGLONG t = g_ica_irr_since[ICA_SLAVE][i];
+>             if (t && (adapter_state[ICA_SLAVE].ica_irr & (1 << i)) &&
+>                 (!since || t < since))
+>                 since = t;
+>         }
+>     } else {
+>         since = g_ica_irr_since[ICA_MASTER][line];
+>     }
+>     if (since && now - since >= g_ica_yield_wait) {
+>         g_ica_last_yield[line] = now;
+>         return 1;
+>     }
+>     return 0;
+> }
+> 
+> static int ica_irq0_yield_on(void)
+> {
+>     static int s_on = -1;
+>     if (s_on < 0) {
+>         char b[8];
+>         DWORD n = GetEnvironmentVariableA("NTVDM_IRQ0_YIELD", b, sizeof(b));
+>         s_on = !(n != 0 && n < sizeof(b) && b[0] == '0');
+>     }
+>     return s_on;
+> }
+> #endif /* HAXM */
 > #endif
 > 
-677a695,727
+677a781,813
 >      * Prefer the line that most recently *successfully* asserted
 >      * (ica_interrupt_cpu got past the gate and called host_set_hw_int).
 >      * This honours temporal order across raise/intack and closes a race
@@ -52,13 +138,41 @@
 > #endif
 > 
 >     /*
-705c755,757
+705c841,867
 <     else
 ---
 > #if defined(HAXM)   /* label only referenced by the HAXM/WHP raised-line goto above */
 > ica_accept_use_raised:
+> #if defined(HAXM)
+>     if ((line1 & 0x07) == 0 && asp->ica_master)
+>     {
+>         if (g_ica_irq0_yielded)
+>         {
+>             g_ica_irq0_yielded = 0;     /* one line went ahead: IRQ0 now */
+>         }
+>         else if (asp->ica_count[0] > 1 && ica_irq0_yield_on())
+>         {
+>             /* Queued timer backlog: let a waiting lower-priority line go
+>              * first (see "Timer-backlog yield" above). */
+>             IU8 save_irr = asp->ica_irr;
+>             IU32 alt;
+>             asp->ica_irr &= (IU8)~1;
+>             alt = (IU32)ica_scan_irr(adapter);
+>             asp->ica_irr = save_irr;
+>             if ((alt & 0x80) && ica_line_waited(alt & 0x07))
+>             {
+>                 line1 = alt;
+>                 g_ica_irq0_yielded = 1;
+>             }
+>         }
+>     }
 > #endif
-785a838,845
+> #endif
+726a889,891
+> #if defined(HAXM)
+>             g_ica_irr_since[adapter][line1] = 0;
+> #endif
+785a951,958
 >     /* Remember which line just *successfully* escalated to host_set_hw_int.
 >      * ica_accept will prefer this over scan_irr priority to close the
 >      * race-window where another thread sets a higher-priority IRR bit
@@ -67,11 +181,15 @@
 > #if defined(HAXM)   /* HAXM/WHP builds only (WHP = HAXM && HYPERV); CCPU excluded */
 >     g_ica_raised_line[adapter] = (IS32)line;
 > #endif
-2219a2280,2282
+1416a1590,1592
+> #if defined(HAXM)
+>         g_ica_irr_since[adapter][line_no] = ica_qpc();
+> #endif
+2219a2396,2398
 > #if defined(HAXM)
 >     g_ica_raised_line[ICA_MASTER] = -1;
 > #endif
-2306a2370,2372
+2306a2486,2488
 > #if defined(HAXM)
 >     g_ica_raised_line[ICA_SLAVE] = -1;
 > #endif

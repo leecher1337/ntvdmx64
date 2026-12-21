@@ -343,6 +343,7 @@ static DWORD __fastcall EmulatorOutput( register SFm* const, DWORD dwTicks);
 
 static void __fastcall EmulatorEndUpdate( register SFm* const);
 static void __fastcall EmulatorWrite( register SFm* const, unsigned uIndex, BYTE const ubData);
+static void EmulatorDrainFifo( register SFm* const);
 static void __fastcall EmulatorClockTick( register SFm* const, unsigned char aucOutputBuffer[]);
 
 static void __fastcall EmulatorEnvelope( register SFm* const);
@@ -354,6 +355,75 @@ static void __fastcall EmulatorKonEvent( register SFm* const, unsigned uSlot, BO
  * Module data
  ***************************************************************************/
 static SFm s_fm;
+
+#if OPT_ADLIB_EMULATOR
+/*
+ * Guest register write FIFO.
+ * Guest OPL writes used to call EmulatorWrite directly, which claims csSynth.
+ * The output thread holds csSynth while it renders the next interval, so a
+ * write from the guest's timer/music ISR could block the emulated CPU for a
+ * whole render (ms at 44.1kHz), delaying every other IRQ behind it (BLOOD's
+ * SB DMA IRQ -> stale audio blocks). Writes are now queued here under a tiny
+ * lock and applied in order by the output thread before each render.
+ * NTVDM_FM_SYNCWRITE=1 restores the old direct path.
+ * NTVDM_SB_STATS=1 prints write/render statistics every 2 s.
+ */
+#define FM_FIFO_SIZE 4096               /* power of 2 */
+static CRITICAL_SECTION s_csFifo;
+static WORD s_awFifoReg[ FM_FIFO_SIZE];
+static BYTE s_abFifoData[ FM_FIFO_SIZE];
+static unsigned s_uFifoHead, s_uFifoTail;
+static BOOL s_bFifoInit = FALSE;
+static BOOL s_bFmSyncWrite = FALSE;
+static BOOL s_bFmStats = FALSE;
+static LARGE_INTEGER s_liFmQpf;
+static LONGLONG s_llFmStatQpc;
+static ULONG s_ulFmWrites, s_ulFmFull, s_ulFmRenders, s_ulFmRenderMaxUs;
+static ULONG s_ulFmFifoMax;
+static ULONGLONG s_ullFmRenderSumUs;
+
+static BOOL FmEnvFlag( LPCSTR pszName)
+  {
+  char buf[ 8];
+  DWORD n = GetEnvironmentVariableA( pszName, buf, sizeof( buf));
+  return n != 0 && n < sizeof( buf) && buf[ 0] != '0';
+  }
+
+static void FmFifoInit( void)
+  {
+  if ( s_bFifoInit)
+    return;
+  InitializeCriticalSection( &s_csFifo);
+  s_uFifoHead = s_uFifoTail = 0;
+  s_bFmSyncWrite = FmEnvFlag( "NTVDM_FM_SYNCWRITE");
+  s_bFmStats = FmEnvFlag( "NTVDM_SB_STATS");
+  QueryPerformanceFrequency( &s_liFmQpf);
+  s_bFifoInit = TRUE;
+  }
+
+/* Queue a guest write. Returns FALSE if the FIFO is full. */
+static BOOL FmFifoPut( WORD wReg, BYTE ubData)
+  {
+  unsigned uNext, uUsed;
+
+  EnterCriticalSection( &s_csFifo);
+  uNext = (s_uFifoHead + 1) & (FM_FIFO_SIZE - 1);
+  if ( uNext == s_uFifoTail)
+    {
+    LeaveCriticalSection( &s_csFifo);
+    return FALSE;
+    }
+  s_awFifoReg[ s_uFifoHead] = wReg;
+  s_abFifoData[ s_uFifoHead] = ubData;
+  s_uFifoHead = uNext;
+  uUsed = (s_uFifoHead - s_uFifoTail) & (FM_FIFO_SIZE - 1);
+  if ( uUsed > s_ulFmFifoMax)
+    s_ulFmFifoMax = uUsed;
+  s_ulFmWrites++;
+  LeaveCriticalSection( &s_csFifo);
+  return TRUE;
+  }
+#endif
 
 #if OPT_ADLIB_EMULATOR
 // Sine wave lookup table
@@ -570,6 +640,7 @@ extern SFm* FmInit( SDs* pDs)
   // Setup a critical section to guard the synth data from 
   // concurrent foreground & background output thread access
   InitializeCriticalSection( &pFm->csSynth);
+  FmFifoInit();
 
   // Create the auto reset output event
   pFm->hSynthEvent = CreateEvent( NULL, FALSE, FALSE, NULL);
@@ -998,8 +1069,17 @@ extern void __fastcall FmWrite(
 #if OPT_ADLIB_EMULATOR
   if ( kModeEmulate == pFm->eMode)
     {
-    // Update the register cache
-    EmulatorWrite( pFm, pFm->wAddr, ubData);
+    // Queue for the output thread; apply directly only if requested or
+    // the FIFO is full (then drain it first to keep the order).
+    if ( s_bFmSyncWrite || !FmFifoPut( pFm->wAddr, ubData))
+      {
+      EnterCriticalSection( &pFm->csSynth);
+      EmulatorDrainFifo( pFm);
+      EmulatorWrite( pFm, pFm->wAddr, ubData);
+      LeaveCriticalSection( &pFm->csSynth);
+      if ( !s_bFmSyncWrite)
+        s_ulFmFull++;
+      }
     return;
     }
 #endif // OPT_ADLIB_EMULATOR
@@ -1007,15 +1087,21 @@ extern void __fastcall FmWrite(
 
 
 /*
- * Set volume
+ * Set volume: 0 = mute .. 255 = unity (no amplification). Applied as a
+ * software gain to the rendered output; set by the SB mixer FM register
+ * (nt_sbmxr.c). Global, so it may be called before/without an SFm.
  */
+static volatile int s_iFmGainL = 256, s_iFmGainR = 256;   // 8.8 fixed point
+
 extern BOOL FmSetVolume(
   register SFm* pFm, 
   BYTE ubLeftVolume,
   BYTE ubRightVolume
 ) {
   TRACE( 3, ("FmSetVolume(%u,%u) \n", ubLeftVolume, ubRightVolume));
-  return FALSE;
+  s_iFmGainL = ubLeftVolume == 255 ? 256 : ubLeftVolume;
+  s_iFmGainR = ubRightVolume == 255 ? 256 : ubRightVolume;
+  return TRUE;
   }
 
 
@@ -1195,6 +1281,10 @@ static BOOL FmDeviceWrite(
     if ( NULL == pFm->hFm)
       return FALSE;
 
+    // Apply queued guest writes first to keep the order
+    EnterCriticalSection( &pFm->csSynth);
+    EmulatorDrainFifo( pFm);
+
     // Unpack the register writes
     uIndex = 0;
     for ( ; dwCount; dwCount -= sizeof( *pSynthData), ++pSynthData)
@@ -1214,9 +1304,11 @@ static BOOL FmDeviceWrite(
         break;
       default:
         ASSERT( !"FmDeviceWrite to invalid port");
+        LeaveCriticalSection( &pFm->csSynth);
         return FALSE;
         }
       }
+    LeaveCriticalSection( &pFm->csSynth);
     return TRUE;
     }
   }
@@ -1479,6 +1571,35 @@ void EmulatorStop( register SFm* const pFm)
 
 
 /*
+ * Apply queued guest writes. Caller holds csSynth.
+ */
+static void EmulatorDrainFifo( register SFm* const pFm)
+  {
+  WORD awReg[ 256];
+  BYTE abData[ 256];
+  unsigned u, n;
+
+  if ( !s_bFifoInit)
+    return;
+  for (;;)
+    {
+    EnterCriticalSection( &s_csFifo);
+    for ( n = 0; n < 256 && s_uFifoTail != s_uFifoHead; ++n)
+      {
+      awReg[ n] = s_awFifoReg[ s_uFifoTail];
+      abData[ n] = s_abFifoData[ s_uFifoTail];
+      s_uFifoTail = (s_uFifoTail + 1) & (FM_FIFO_SIZE - 1);
+      }
+    LeaveCriticalSection( &s_csFifo);
+    if ( 0 == n)
+      break;
+    for ( u = 0; u < n; ++u)
+      EmulatorWrite( pFm, awReg[ u], abData[ u]);
+    }
+  }
+
+
+/*
  * Emulator register write
  */
 void __fastcall EmulatorWrite(
@@ -1693,13 +1814,39 @@ static DWORD WINAPI EmulatorThread( LPVOID pvContext)
     EnterCriticalSection( &pFm->csSynth);
     TRACE( 3, ("EmulatorThread() claimed Synth\n"));
 
+    // Apply the guest writes queued since the last interval
+    EmulatorDrainFifo( pFm);
+
     // Refill the output buffer
     if ( NULL != pFm->pdsBuffer)
       {
+      LARGE_INTEGER liT0, liT1;
 #if OPT_CATCH_EXCEPTIONS
       { unsigned long ulExcept = 0; __try {
 #endif
+      QueryPerformanceCounter( &liT0);
       EmulatorOutput( pFm, pFm->dwTicksPerInterval);
+      QueryPerformanceCounter( &liT1);
+      if ( s_bFmStats)
+        {
+        ULONG ulUs = (ULONG)((liT1.QuadPart - liT0.QuadPart) * 1000000 / s_liFmQpf.QuadPart);
+        s_ulFmRenders++;
+        s_ullFmRenderSumUs += ulUs;
+        if ( ulUs > s_ulFmRenderMaxUs)
+          s_ulFmRenderMaxUs = ulUs;
+        if ( liT1.QuadPart - s_llFmStatQpc > 2 * s_liFmQpf.QuadPart)
+          {
+          char buf[ 200];
+          s_llFmStatQpc = liT1.QuadPart;
+          wsprintfA( buf, "FMS: writes=%lu fifomax=%lu full=%lu renders=%lu renderavg=%luus rendermax=%luus sync=%d\n",
+            s_ulFmWrites, s_ulFmFifoMax, s_ulFmFull, s_ulFmRenders,
+            s_ulFmRenders ? (ULONG)(s_ullFmRenderSumUs / s_ulFmRenders) : 0,
+            s_ulFmRenderMaxUs, s_bFmSyncWrite);
+          OutputDebugStringA( buf);
+          s_ulFmWrites = s_ulFmFull = s_ulFmRenders = s_ulFmRenderMaxUs = s_ulFmFifoMax = 0;
+          s_ullFmRenderSumUs = 0;
+          }
+        }
 #if OPT_CATCH_EXCEPTIONS
       } __except( ulExcept = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         TRACE( -1, (">>> EmulatorThread() uncaught exception 0x%08lx\n", ulExcept));
@@ -2428,6 +2575,12 @@ void __fastcall EmulatorClockTick(
         iLeft += iOutput;
       }
     }
+
+  // Mixer FM volume
+  if ( s_iFmGainL != 256)
+    iLeft = (iLeft * s_iFmGainL) >> 8;
+  if ( s_iFmGainR != 256)
+    iRight = (iRight * s_iFmGainR) >> 8;
 
   // Attenuate to prevent clipping & saturate
   iLeft /= 4;

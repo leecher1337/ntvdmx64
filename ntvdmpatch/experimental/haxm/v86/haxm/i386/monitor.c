@@ -219,6 +219,58 @@ volatile LONG g_in_haxrun       = 0;
 volatile LONG g_kick_pending    = 0;
 DWORD         g_cpu_simulate_tid = 0;
 
+/* --- Paced timer ticks (port of WHP_DELAYED_IRQ_POLL) -----------------------
+ * The heartbeat (~18 Hz) generates all PIT ticks of its interval at once.
+ * Untimed, they reached the guest back to back: DOOM at 140 Hz got bursts of
+ * 8 IRQ0s every 55 ms, and the SB IRQ5 waited behind each burst (block-end
+ * IRQ up to 60 ms late with 11.5 ms blocks -> choppy SFX).  With
+ * g_DelayIrqPollMode set, timer.c spaces the ticks over the interval and
+ * nt_eoi.c holds each one until its deadline; we release due lines after every
+ * exit and from haxm_irqpoll_thread (guest running without exits), whose
+ * release raises the IRQ via cpu_interrupt() -> KICKOFF.  Protected-mode
+ * guests and PIT <= ~400 Hz only, exactly as on WHP: real-mode games
+ * (SkyRoads, Wolf3D) and fast PIT rates (BLOOD 961 Hz) run better untimed. */
+#define HAXM_DELAYED_IRQ_POLL 1
+#define HAXM_DELAYED_IRQ_MIN_COUNT (1193182UL / 400)
+#if HAXM_DELAYED_IRQ_POLL
+extern volatile ULONG g_DelayIrqPollMode;               /* nt_eoi.c */
+extern void host_DelayHwInterruptPoll(void);            /* nt_eoi.c */
+extern LONG host_DelayHwInterruptNextDueUs(void);       /* nt_eoi.c */
+extern unsigned long GetTimer0InitialCount(void);       /* timer.c  */
+/* Vista+ API; the NT4-era headers do not declare it (kernel32.lib has it). */
+HANDLE WINAPI CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static HANDLE g_irqpoll_thread = NULL;
+
+static DWORD WINAPI haxm_irqpoll_thread(LPVOID arg)
+{
+    unsigned long cur_res = 0;
+    HANDLE hTimer;
+    (void)arg;
+    NtSetTimerResolution(10000, 1, &cur_res);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    hTimer = CreateWaitableTimerExW(NULL, NULL,
+                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        LONG due = host_DelayHwInterruptNextDueUs();
+        if (due < 0 || due > 20000) due = 20000;    /* nothing due: idle poll */
+        if (due > 0) {
+            if (hTimer) {
+                LARGE_INTEGER t;
+                t.QuadPart = -(LONGLONG)due * 10;
+                SetWaitableTimer(hTimer, &t, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(hTimer, 100);
+            } else {
+                Sleep(due / 1000 ? due / 1000 : 1);
+            }
+        }
+        host_DelayHwInterruptPoll();    /* raise -> cpu_interrupt -> kick */
+    }
+}
+#endif
+
 
 /* Called from cpu_interrupt() (haxm/x86/int.c) on worker threads after a pending
  * IRQ bit has been set.  Forces the running VCPU out to userspace; deduped so a
@@ -1682,6 +1734,12 @@ Return Value:
     /* Publish the VCPU thread id so cpu_interrupt() (called on worker threads)
      * knows not to kick from this thread itself. */
     g_cpu_simulate_tid = GetCurrentThreadId();
+#if HAXM_DELAYED_IRQ_POLL
+    if (g_irqpoll_thread == NULL) {
+        DWORD tid;
+        g_irqpoll_thread = CreateThread(NULL, 0, haxm_irqpoll_thread, NULL, 0, &tid);
+    }
+#endif
 
     ContinueExecution = TRUE;
 
@@ -1709,6 +1767,9 @@ Return Value:
 
         InterlockedExchange(&g_in_haxrun, 0);
         InterlockedExchange(&g_kick_pending, 0);    /* allow the next kick */
+#if HAXM_DELAYED_IRQ_POLL
+        host_DelayHwInterruptPoll();    /* release delayed IRQ lines that are due */
+#endif
 
         ASSERT(InterlockedDecrement(&NumTasks) < 0);
 
@@ -1834,6 +1895,11 @@ Return Value:
 #endif
 
         DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL);
+#if HAXM_DELAYED_IRQ_POLL
+        /* see HAXM_DELAYED_IRQ_POLL: PM guests at PIT <= ~400 Hz only */
+        g_DelayIrqPollMode = haxm_guest_in_pm() &&
+                             GetTimer0InitialCount() >= HAXM_DELAYED_IRQ_MIN_COUNT;
+#endif
 
 #if DBG
         {

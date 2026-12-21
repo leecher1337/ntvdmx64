@@ -1023,7 +1023,19 @@ static DWORD WINAPI pit_timer_thread_proc(LPVOID arg)
 #if WHP_DELAYED_IRQ_POLL
             /* still release delayed IRQ lines (keyboard, timer catch-up) */
             LONG due = host_DelayHwInterruptNextDueUs();
+            int  irq_waiting = (*pNtVDMState & VDM_INTERRUPT_PENDING) != 0;
             if (due < 0 || due > 20000) due = 20000;
+            /* An IRQ is pending but undelivered: come back within 1 ms and
+             * force an exit (below).  Delivery otherwise happens only at VM
+             * exits, and a guest that runs without exits (Build engine SETUP:
+             * ~40/s) kept e.g. the SB IRQ5 or a keyboard IRQ1 released by the
+             * previous handler's EOI -- which the I/O fast path serviced
+             * without a dispatch -- until the next 55 ms heartbeat (choppy
+             * sound test, laggy menu).  At the forced exit the usual rules
+             * apply (inject if IF=1, else the INTWIN_LATE_US window). Delivering
+             * eagerly right after the EOI/IRET instead broke DOS/4GW's
+             * interrupt relay (BLOOD #GP loops). */
+            if (irq_waiting && due > 1000) due = 1000;
             if (hTimer && due > 0) {
                 LARGE_INTEGER t;
                 t.QuadPart = -(LONGLONG)due * 10;
@@ -1033,6 +1045,8 @@ static DWORD WINAPI pit_timer_thread_proc(LPVOID arg)
                 Sleep(due / 1000 ? due / 1000 : 1);
             }
             host_DelayHwInterruptPoll();
+            if (irq_waiting && (*pNtVDMState & VDM_INTERRUPT_PENDING))
+                hyperv_cancel_run_if_running();
 #else
             Sleep(20);
 #endif
@@ -1848,6 +1862,9 @@ static int hyperv_step_bp_for_next(void)
     return !ip.indirect;
 }
 
+/* nt_sbstream.c: SB IRQ latency statistics (NTVDM_SB_STATS), cheap no-op otherwise */
+void SbStreamNoteInject(ULONG vector);
+
 BOOL hyperv_inject_interrupt(uint32_t vector)
 {
     WHV_REGISTER_NAME  names[1] = { WHvRegisterPendingInterruption };
@@ -1892,6 +1909,8 @@ BOOL hyperv_inject_interrupt(uint32_t vector)
 
     hr = WHvSetVirtualProcessorRegisters(g_Partition, g_VpIndex,
                                          names, 1, vals);
+    if (SUCCEEDED(hr))
+        SbStreamNoteInject(vector);
 #if WHP_DEBUG_VERBOSE
     {   /* DIAGNOSTIC: log every accepted injection. */
         static volatile LONG s_n = 0;
