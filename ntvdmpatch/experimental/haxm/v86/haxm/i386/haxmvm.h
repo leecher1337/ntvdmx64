@@ -253,7 +253,8 @@ typedef enum exit_status {
 	HAX_EXIT_NMI,
 	HAX_EXIT_COALESCED_MMIO,
 	HAX_EXIT_STRING_MMIO,
-	HAX_EXIT_TIMER          /* benign forced exit (async kick); re-iterate */
+	HAX_EXIT_TIMER,         /* benign forced exit (async kick); re-iterate */
+	HAX_EXIT_MMIO_DONE      /* pending MMIO instruction finished (mmio_done_exit) */
 } exit_status;
 typedef enum exit_reason {
     VMX_EXIT_INT_EXCEPTION_NMI       =  0, // An SW interrupt, exception or NMI has occurred
@@ -416,6 +417,11 @@ struct hax_tunnel {
 		} nmi;
     };
     uint64_t apic_base;
+    /* HAX_CAP_MMIO_DONE_EXIT: set when a HAX_EXIT_FAST_MMIO has been serviced;
+     * the next run then finishes that instruction and returns
+     * HAX_EXIT_MMIO_DONE instead of entering the guest.  Cleared by the driver. */
+    uint32_t mmio_done_exit;
+    uint32_t pad1;
 };
 enum run_flag {
     HAX_EXIT = 0,
@@ -536,6 +542,8 @@ struct hax_capabilityinfo
  * kernel BSOD, so the EGA per-access trap MUST only be used when this is set.
  * (bit 8 left reserved; 9 = COALESCED.) */
 #define HAX_CAP_RAM_FAULTISMMIO    (1 << 10)
+/* winfo bit (1<<11): hax_tunnel.mmio_done_exit / HAX_EXIT_MMIO_DONE supported */
+#define HAX_CAP_MMIO_DONE_EXIT     (1 << 11)
     uint16_t wstatus;
     /*
      * valid when HAXM is not working

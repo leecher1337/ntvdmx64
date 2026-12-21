@@ -71,6 +71,19 @@ static DWORD g_fastmmio_burst = 0;
 #define HAXM_FASTMMIO_FASTPATH 1
 #endif
 
+/* Run real-mode code following a trapped VRAM access in-process (see
+ * vram_interp_run).  Needs HAXM_FASTMMIO_FASTPATH and a driver with
+ * HAX_CAP_MMIO_DONE_EXIT; inert otherwise. */
+#ifndef HAXM_VRAM_INTERP
+#define HAXM_VRAM_INTERP 1
+#endif
+#ifndef HAXM_VRAM_INTERP_STATS
+#define HAXM_VRAM_INTERP_STATS 0   /* 1: "VINTERP" stats line once a second */
+#endif
+#if HAXM_VRAM_INTERP
+extern BOOL g_haxm_mmio_done_exit;
+#endif
+
 /* I/O hot path: EventVdmIo()/EventVdmStringIo() work purely from tunnel->io +
  * iobuf (the kernel marshals the datum via io_buf and write-backs the guest
  * register on resume), so the GET_REGS + SET_REGS the slow path wraps them in
@@ -439,6 +452,12 @@ void haxmvm_init()
      * so we must NOT enable the trap unless the driver advertises the fix.
      * sas.c's vram_apply_mapping() gates on g_haxm_faultismmio_supported. */
     g_haxm_faultismmio_supported = (cap.winfo & HAX_CAP_RAM_FAULTISMMIO) ? TRUE : FALSE;
+#if HAXM_VRAM_INTERP
+    g_haxm_mmio_done_exit = (cap.winfo & HAX_CAP_MMIO_DONE_EXIT) ? TRUE : FALSE;
+#if HAXM_VRAM_INTERP_STATS
+    OutputDebugStringA(g_haxm_mmio_done_exit ? "VINTERP driver mmio_done_exit=1\n" : "VINTERP driver mmio_done_exit=0 (interpreter off)\n");
+#endif
+#endif
     if (!g_haxm_faultismmio_supported) {
         OutputDebugStringA(
             "HAXM: installed driver is missing the SET_RAM FAULTISMMIO fix; "
@@ -738,6 +757,845 @@ static void haxm_adlib_delay_collapse(void)
 }
 #endif
 
+/* =====================================================================
+ * VRAM loop interpreter (HAXM_VRAM_INTERP), ported from the WHP backend.
+ *
+ * A planar EGA/VGA aperture is trapped (sas.c, FAULTISMMIO), so every guest
+ * access to it is a VM exit; drawing loops such as Lemmings'
+ *     mov al,es:[di] / movsb / loop
+ *     mov ah,es:[di] / not ah / mov al,8 / mov ss:[000E],ax / out dx,ax /
+ *     movsb / loop
+ * cost 2-3 exits per byte.  The in-kernel emulator finishes a trapped
+ * instruction only on the next run, so with a driver that advertises
+ * HAX_CAP_MMIO_DONE_EXIT the FAST_MMIO fast path sets the tunnel's
+ * mmio_done_exit: the driver then returns HAX_EXIT_MMIO_DONE right after
+ * finishing the instruction instead of entering the guest, and we keep
+ * executing the following guest instructions here, on the state fetched
+ * with GET_REGS, for as long as they are
+ * simple 16-bit real-mode instructions: VRAM accesses go straight to
+ * sas_PR/sas_PW (CVIDC, exactly what the FAST_MMIO path does), plain RAM
+ * below A0000 is accessed directly, port I/O goes through inb/outb like
+ * the I/O exit path.  Stops (without executing it) at the first instruction
+ * it does not know, at any memory operand outside RAM/VRAM, after a VGA
+ * register write that disarms the trap, when an interrupt is pending, or
+ * after VI_BUDGET instructions -- the guest then resumes natively there.
+ *
+ * Real mode only (CR0.PE clear): segment base = selector << 4, 16-bit
+ * operands and addresses; an operand- or address-size prefix stops it.
+ * ===================================================================== */
+#define VI_BUDGET 4096
+#define VI_DEBUG_ENABLED 0x20   /* GLOBAL_nanoDebugControl: NANO_ENABLED */
+
+#if HAXM_VRAM_INTERP
+extern GLOBAL BOOL haxm_vram_is_trapped(VOID);   /* sas.c */
+extern GLOBAL VOID haxm_vram_reeval_trap(VOID);  /* sas.c */
+
+BOOL g_haxm_mmio_done_exit = FALSE;     /* driver has HAX_CAP_MMIO_DONE_EXIT */
+
+enum { ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR,
+       ALU_CMP, ALU_TEST };
+
+static int byte_parity(DWORD v)   /* 1 if low byte has even number of set bits */
+{
+    v &= 0xFF; v ^= v >> 4; v ^= v >> 2; v ^= v >> 1; return !(v & 1);
+}
+
+/* Compute `a OP b` at width sz, updating *ef (the EFLAGS image). */
+static DWORD alu_compute(int op, DWORD a, DWORD b, int sz, DWORD *ef)
+{
+    DWORD  mask = (sz==1)?0xFFu : (sz==2)?0xFFFFu : 0xFFFFFFFFu;
+    DWORD  sign = (sz==1)?0x80u : (sz==2)?0x8000u : 0x80000000u;
+    DWORD  cin  = (*ef & 0x1u);
+    UINT64 wide;
+    DWORD  res = 0;
+    int    cf = 0, of = 0, af = 0;
+
+    a &= mask; b &= mask;
+    switch (op) {
+    case ALU_ADD:           wide = (UINT64)a + b;       res = (DWORD)wide & mask; cf = (wide > mask); af = ((a^b^res)&0x10)!=0; of = ((~(a^b))&(a^res)&sign)!=0; break;
+    case ALU_ADC:           wide = (UINT64)a + b + cin; res = (DWORD)wide & mask; cf = (wide > mask); af = ((a^b^res)&0x10)!=0; of = ((~(a^b))&(a^res)&sign)!=0; break;
+    case ALU_SUB: case ALU_CMP: wide = (UINT64)a - b;  res = (DWORD)wide & mask; cf = (a < b);        af = ((a^b^res)&0x10)!=0; of = (((a^b))&(a^res)&sign)!=0; break;
+    case ALU_SBB:           wide = (UINT64)a - b - cin; res = (DWORD)wide & mask; cf = ((UINT64)a < (UINT64)b + cin); af = ((a^b^res)&0x10)!=0; of = (((a^b))&(a^res)&sign)!=0; break;
+    case ALU_AND: case ALU_TEST: res = (a & b) & mask; break;
+    case ALU_OR:            res = (a | b) & mask;       break;
+    case ALU_XOR:           res = (a ^ b) & mask;       break;
+    }
+    /* SF/ZF/PF from result; CF/OF/AF as computed (0 for logic ops). */
+    *ef &= ~(0x1u|0x4u|0x10u|0x40u|0x80u|0x800u);
+    if (cf)            *ef |= 0x1u;
+    if (af)            *ef |= 0x10u;
+    if (of)            *ef |= 0x800u;
+    if (res == 0)      *ef |= 0x40u;
+    if (res & sign)    *ef |= 0x80u;
+    if (byte_parity(res)) *ef |= 0x4u;
+    return res;
+}
+
+
+#if HAXM_VRAM_INTERP_STATS
+static ULONG vi_st_runs, vi_st_insns, vi_st_budget, vi_st_irq, vi_st_mem, vi_st_trap;
+static ULONG vi_st_stop[256];
+static DWORD vi_st_last;
+static void vi_stats_report(void)
+{
+    DWORD now = GetTickCount();
+    char  b[300], one[24];
+    ULONG i, k;
+
+    if ((DWORD)(now - vi_st_last) < 1000) return;
+    vi_st_last = now;
+    _snprintf(b, sizeof(b), "VINTERP runs=%lu insns=%lu (%.1f/run) stop: budget=%lu irq=%lu mem=%lu trap=%lu op:",
+              vi_st_runs, vi_st_insns, vi_st_runs ? (double)vi_st_insns / vi_st_runs : 0.0,
+              vi_st_budget, vi_st_irq, vi_st_mem, vi_st_trap);
+    b[sizeof(b) - 1] = 0;
+    for (k = 0; k < 8; k++) {           /* top 8 unknown opcodes */
+        ULONG best = 0, bi = 0;
+        for (i = 0; i < 256; i++) if (vi_st_stop[i] > best) { best = vi_st_stop[i]; bi = i; }
+        if (!best) break;
+        _snprintf(one, sizeof(one), " %02lX=%lu", bi, best); one[sizeof(one) - 1] = 0;
+        strncat(b, one, sizeof(b) - strlen(b) - 2);
+        vi_st_stop[bi] = 0;
+    }
+    strncat(b, "\n", sizeof(b) - strlen(b) - 1);
+    OutputDebugStringA(b);
+    vi_st_runs = vi_st_insns = vi_st_budget = vi_st_irq = vi_st_mem = vi_st_trap = 0;
+    memset(vi_st_stop, 0, sizeof(vi_st_stop));
+}
+#endif
+
+/* register views on the shadow state (x86 numbering) */
+#define VI_R16(n)  (*(USHORT *)&state._regs[(n)])
+static BYTE *vi_r8p(unsigned n)
+{
+    return (n < 4) ? (BYTE *)&state._regs[n] : (BYTE *)&state._regs[n - 4] + 1;
+}
+
+static DWORD  vi_ss_base;
+static USHORT vi_ss_sel;
+static DWORD vi_get_ss_base(void)
+{
+    vi_ss_base = (DWORD)state._ss.base;
+    vi_ss_sel  = state._ss.selector;
+    return vi_ss_base;
+}
+
+/* real-mode data segment load into the state (SET_REGS pushes it) */
+static void vi_set_seg(segment_desc_t *s, USHORT sel)
+{
+    s->selector = sel;
+    s->base     = (uint64)sel << 4;
+}
+
+/* memory: 0 = not allowed, 1 = RAM, 2 = VRAM */
+static int vi_mem_kind(DWORD lin, int sz)
+{
+    DWORD end = lin + (DWORD)sz - 1;
+    if (end < 0xA0000u)
+        return 1;
+    if (lin >= (DWORD)gvi_pc_low_regen && end <= (DWORD)gvi_pc_high_regen &&
+        lin >= 0xA0000u && end <= 0xBFFFFu)
+        return 2;
+    return 0;
+}
+static DWORD vi_rd(DWORD lin, int sz, int kind)
+{
+    if (kind == 2) return (sz == 1) ? sas_PR8(lin) : sas_PR16(lin);
+    {
+        const BYTE *p = (const BYTE *)Start_of_M_area + lin;
+        return (sz == 1) ? p[0] : (DWORD)(*(const USHORT *)p);
+    }
+}
+static void vi_wr(DWORD lin, int sz, DWORD v, int kind)
+{
+    if (kind == 2) { if (sz == 1) sas_PW8(lin, (BYTE)v); else sas_PW16(lin, (WORD)v); return; }
+    {
+        BYTE *p = (BYTE *)Start_of_M_area + lin;
+        if (sz == 1) p[0] = (BYTE)v; else *(USHORT *)p = (USHORT)v;
+    }
+}
+
+/* port I/O through the device emulation, as the I/O fast path does (VGA
+ * ports sync the flat aperture first) */
+static DWORD vi_port_in(USHORT port, int sz)
+{
+    half_word b = 0;
+    word      w = 0;
+    if (port >= 0x3B0 && port <= 0x3DF)      /* port_is_video() */
+        haxm_sync_vram();
+    if (sz == 1) { inb(port, &b); return b; }
+    inw(port, &w);
+    return w;
+}
+static void vi_port_out(USHORT port, int sz, DWORD v)
+{
+    if (port >= 0x3B0 && port <= 0x3DF)      /* port_is_video() */
+        haxm_sync_vram();
+    if (sz == 1) outb(port, (half_word)v);
+    else         outw(port, (word)v);
+}
+
+static int vi_cond(int cc, DWORD f)
+{
+    int cf = (f & 0x001) != 0, pf = (f & 0x004) != 0, zf = (f & 0x040) != 0,
+        sf = (f & 0x080) != 0, of = (f & 0x800) != 0, r;
+    switch (cc >> 1) {
+    case 0:  r = of; break;
+    case 1:  r = cf; break;
+    case 2:  r = zf; break;
+    case 3:  r = cf || zf; break;
+    case 4:  r = sf; break;
+    case 5:  r = pf; break;
+    case 6:  r = sf != of; break;
+    default: r = zf || (sf != of); break;
+    }
+    return (cc & 1) ? !r : r;
+}
+
+/* shift/rotate group 2 (/0 ROL /1 ROR /2 RCL /3 RCR /4 SHL /5 SHR /6 SAL
+ * /7 SAR).  Always returns TRUE. */
+static BOOL vi_shift(int op, DWORD *val, unsigned cnt, int sz, DWORD *ef)
+{
+    DWORD  bits = sz * 8, mask = (sz == 1) ? 0xFFu : 0xFFFFu, sign = (sz == 1) ? 0x80u : 0x8000u;
+    DWORD  v = *val & mask, f = *ef;
+    int    cf = 0, of;
+
+    cnt &= 0x1F;
+    if (!cnt) return TRUE;
+    if (op == 2 || op == 3) {           /* RCL / RCR: rotate through CF */
+        unsigned c = cnt % (bits + 1), i;
+        cf = f & 1;
+        for (i = 0; i < c; i++) {
+            if (op == 2) { int nc = (v & sign) != 0; v = ((v << 1) | (DWORD)cf) & mask; cf = nc; }
+            else         { int nc = v & 1; v = (v >> 1) | (cf ? sign : 0); cf = nc; }
+        }
+        if (!c) return TRUE;            /* count multiple of width+1: no change */
+        of = (op == 2) ? (((v & sign) != 0) ^ cf)
+                       : (((v & sign) != 0) ^ ((v & (sign >> 1)) != 0));
+        f = (f & ~0x801u) | (cf ? 1u : 0) | (of ? 0x800u : 0);
+        *val = v; *ef = f;
+        return TRUE;
+    }
+    switch (op) {
+    case 0: { unsigned c = cnt % bits; v = ((v << c) | (v >> ((bits - c) % bits))) & mask;
+              cf = v & 1; of = ((v & sign) != 0) ^ cf;
+              f = (f & ~0x801u) | (cf ? 1u : 0) | (of ? 0x800u : 0); *val = v; *ef = f; return TRUE; }
+    case 1: { unsigned c = cnt % bits; v = ((v >> c) | (v << ((bits - c) % bits))) & mask;
+              cf = (v & sign) != 0; of = ((v & sign) != 0) ^ ((v & (sign >> 1)) != 0);
+              f = (f & ~0x801u) | (cf ? 1u : 0) | (of ? 0x800u : 0); *val = v; *ef = f; return TRUE; }
+    case 4: case 6:
+        cf = (cnt <= bits) ? ((v >> (bits - cnt)) & 1) : 0;
+        v = (cnt < 32) ? (v << cnt) & mask : 0;
+        of = ((v & sign) != 0) ^ cf;
+        break;
+    case 5:
+        cf = (cnt <= bits) ? ((v >> (cnt - 1)) & 1) : 0;
+        of = (v & sign) != 0;
+        v = (cnt < 32) ? (v >> cnt) : 0;
+        break;
+    default: /* 7 SAR */
+        { LONG sv = (sz == 1) ? (LONG)(signed char)v : (LONG)(short)v;
+          unsigned c = cnt > bits ? bits : cnt;
+          cf = (sv >> (c - 1)) & 1; sv >>= c; v = (DWORD)sv & mask; of = 0; }
+        break;
+    }
+    f &= ~(0x1u | 0x4u | 0x40u | 0x80u | 0x800u);
+    if (cf) f |= 0x1u;
+    if (of) f |= 0x800u;
+    if (v == 0) f |= 0x40u;
+    if (v & sign) f |= 0x80u;
+    if (byte_parity(v)) f |= 0x4u;
+    *val = v; *ef = f;
+    return TRUE;
+}
+
+/* Run the guest from the shadow state's CS:IP.  Returns the number of
+ * instructions executed (0 = none, nothing touched). */
+static ULONG vram_interp_run(void)
+{
+    const BYTE *M = (const BYTE *)Start_of_M_area;
+    DWORD cs = (DWORD)state._cs.base, ds = (DWORD)state._ds.base, es = (DWORD)state._es.base;
+    USHORT ip = (USHORT)state._eip;
+    DWORD ef = state._eflags;
+    ULONG n = 0;
+    USHORT ds_sel = state._ds.selector, es_sel = state._es.selector;
+    USHORT cs_sel = state._cs.selector;
+    int    seg_dirty = 0;               /* 1 = DS, 2 = ES, 4 = CS changed */
+    int    shadow = 0;                  /* STI: no interrupt before the next insn */
+    USHORT sti_ip = 0;                  /* where that STI was, to undo it */
+    DWORD  sti_if = 0;                  /* IF before it */
+
+    if (state._cr0 & 1u)                /* real mode only */
+        return 0;
+    if (GLOBAL_nanoDebugControl & VI_DEBUG_ENABLED)
+        return 0;
+    vi_get_ss_base();
+    if (ef & 0x100u)                    /* TF: leave single-stepping alone */
+        return 0;
+
+    while (n < VI_BUDGET) {
+        USHORT ip0 = ip;
+        DWORD  seg = 0xFFFFFFFF;        /* override */
+        int    rep = 0, sh = shadow;
+        BYTE   op;
+        DWORD  lin;
+
+        shadow = 0;
+        if (!sh && (*pNtVDMState & VDM_INTERRUPT_PENDING)) {
+#if HAXM_VRAM_INTERP_STATS
+            vi_st_irq++;
+#endif
+            break;
+        }
+        /* prefixes */
+        for (;;) {
+            if (cs + ip >= 0xA0000u) goto stop_mem;
+            op = M[cs + ip];
+            if (op == 0x26) { seg = es; ip++; continue; }
+            if (op == 0x2E) { seg = cs; ip++; continue; }
+            if (op == 0x36) { seg = vi_get_ss_base(); if (seg == 0xFFFFFFFF) goto stop_op; ip++; continue; }
+            if (op == 0x3E) { seg = ds; ip++; continue; }
+            if (op == 0xF3) { rep = 1; ip++; continue; }
+            if (op == 0xF2) { rep = 2; ip++; continue; }   /* REPNE: = REP for MOVS/STOS/LODS */
+            break;
+        }
+        ip++;
+
+#define FETCH8()   (M[cs + (USHORT)(ip++)])
+#define FETCH16()  (ip += 2, (USHORT)(M[cs + (USHORT)(ip - 2)] | (M[cs + (USHORT)(ip - 1)] << 8)))
+        /* stack: SS:SP must be plain RAM, no wrap */
+#define STK_CHECK_PUSH()                                                       \
+        do { DWORD sb_ = vi_get_ss_base(); USHORT sp_ = (USHORT)(VI_R16(4) - 2); \
+             if (sb_ == 0xFFFFFFFF || sp_ == 0xFFFF || vi_mem_kind(sb_ + sp_, 2) != 1) goto stop_mem; } while (0)
+#define STK_CHECK_POP(k)                                                       \
+        do { DWORD sb_ = vi_get_ss_base(); USHORT sp_ = (USHORT)(VI_R16(4) + 2 * (k)); \
+             if (sb_ == 0xFFFFFFFF || VI_R16(4) > (USHORT)(0xFFFE - 2 * (k)) || vi_mem_kind(sb_ + VI_R16(4), 2 * (k) + 2) != 1) goto stop_mem; \
+             (void)sp_; } while (0)
+#define PUSH16(v)  do { USHORT v_ = (USHORT)(v); VI_R16(4) = (USHORT)(VI_R16(4) - 2); \
+                        *(USHORT *)((BYTE *)Start_of_M_area + vi_ss_base + VI_R16(4)) = v_; } while (0)
+#define POP16()    (VI_R16(4) = (USHORT)(VI_R16(4) + 2), \
+                    *(const USHORT *)((const BYTE *)Start_of_M_area + vi_ss_base + (USHORT)(VI_R16(4) - 2)))
+
+        /* ---- decode a ModRM operand: sets mreg, isreg/rm or ea lin ---- */
+#define MODRM_DECODE()                                                         \
+        do {                                                                   \
+            BYTE mm = FETCH8();                                                \
+            mod = mm >> 6; mreg = (mm >> 3) & 7; rm = mm & 7;                  \
+            if (mod == 3) { isreg = 1; }                                       \
+            else {                                                             \
+                USHORT off = 0; DWORD dseg = ds; int bpbase = 0;               \
+                isreg = 0;                                                     \
+                switch (rm) {                                                  \
+                case 0: off = VI_R16(3) + VI_R16(6); break;                    \
+                case 1: off = VI_R16(3) + VI_R16(7); break;                    \
+                case 2: off = VI_R16(5) + VI_R16(6); bpbase = 1; break;        \
+                case 3: off = VI_R16(5) + VI_R16(7); bpbase = 1; break;        \
+                case 4: off = VI_R16(6); break;                                \
+                case 5: off = VI_R16(7); break;                                \
+                case 6: if (mod == 0) off = 0; else { off = VI_R16(5); bpbase = 1; } break; \
+                default: off = VI_R16(3); break;                               \
+                }                                                              \
+                if (mod == 0 && rm == 6) off = FETCH16();                      \
+                else if (mod == 1) off = (USHORT)(off + (signed char)FETCH8()); \
+                else if (mod == 2) off = (USHORT)(off + FETCH16());            \
+                if (seg != 0xFFFFFFFF) dseg = seg;                             \
+                else if (bpbase) { dseg = vi_get_ss_base(); if (dseg == 0xFFFFFFFF) goto stop_op; } \
+                ea = dseg + off;                                               \
+                if (off == 0xFFFFu) goto stop_mem;  /* no segment wrap */     \
+            }                                                                  \
+        } while (0)
+
+        {
+            int    mod, mreg, rm, isreg, sz, kind = 0;
+            DWORD  ea = 0, a, b, r;
+
+            switch (op) {
+
+            /* ---- ALU r/m,reg / reg,r/m / acc,imm ---- */
+            case 0x00: case 0x01: case 0x02: case 0x03: case 0x08: case 0x09: case 0x0A: case 0x0B:
+            case 0x10: case 0x11: case 0x12: case 0x13: case 0x18: case 0x19: case 0x1A: case 0x1B:
+            case 0x20: case 0x21: case 0x22: case 0x23: case 0x28: case 0x29: case 0x2A: case 0x2B:
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x38: case 0x39: case 0x3A: case 0x3B: {
+                int alu = op >> 3, todir = op & 2;
+                sz = (op & 1) ? 2 : 1;
+                MODRM_DECODE();
+                if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                b = (sz == 1) ? *vi_r8p(mreg) : VI_R16(mreg);
+                if (todir) { DWORD t = a; a = b; b = t; }   /* reg is dest */
+                r = alu_compute(alu, a, b, sz, &ef);
+                if (alu != ALU_CMP) {
+                    if (todir) { if (sz == 1) *vi_r8p(mreg) = (BYTE)r; else VI_R16(mreg) = (USHORT)r; }
+                    else if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)r; else VI_R16(rm) = (USHORT)r; }
+                    else vi_wr(ea, sz, r, kind);
+                }
+                break;
+            }
+            case 0x04: case 0x05: case 0x0C: case 0x0D: case 0x14: case 0x15: case 0x1C: case 0x1D:
+            case 0x24: case 0x25: case 0x2C: case 0x2D: case 0x34: case 0x35: case 0x3C: case 0x3D: {
+                int alu = op >> 3;
+                sz = (op & 1) ? 2 : 1;
+                b = (sz == 1) ? FETCH8() : FETCH16();
+                a = (sz == 1) ? *vi_r8p(0) : VI_R16(0);
+                r = alu_compute(alu, a, b, sz, &ef);
+                if (alu != ALU_CMP) { if (sz == 1) *vi_r8p(0) = (BYTE)r; else VI_R16(0) = (USHORT)r; }
+                break;
+            }
+
+            /* ---- INC/DEC r16 (CF preserved) ---- */
+            case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
+            case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
+                DWORD cf = ef & 1u;
+                r = alu_compute((op < 0x48) ? ALU_ADD : ALU_SUB, VI_R16(op & 7), 1, 2, &ef);
+                ef = (ef & ~1u) | cf;
+                VI_R16(op & 7) = (USHORT)r;
+                break;
+            }
+
+            /* ---- Jcc / JMP / LOOP / JCXZ ---- */
+            case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
+            case 0x78: case 0x79: case 0x7A: case 0x7B: case 0x7C: case 0x7D: case 0x7E: case 0x7F: {
+                signed char d = (signed char)FETCH8();
+                if (vi_cond(op & 0xF, ef)) ip = (USHORT)(ip + d);
+                break;
+            }
+            case 0xEB: { signed char d = (signed char)FETCH8(); ip = (USHORT)(ip + d); break; }
+            case 0xE9: { USHORT d = FETCH16(); ip = (USHORT)(ip + d); break; }
+            case 0xE0: case 0xE1: case 0xE2: {
+                signed char d = (signed char)FETCH8();
+                USHORT cx = (USHORT)(VI_R16(1) - 1);
+                int zf = (ef & 0x40u) != 0, take;
+                VI_R16(1) = cx;
+                take = cx != 0 && (op == 0xE2 || (op == 0xE1 ? zf : !zf));
+                if (take) ip = (USHORT)(ip + d);
+                break;
+            }
+            case 0xE3: { signed char d = (signed char)FETCH8(); if (VI_R16(1) == 0) ip = (USHORT)(ip + d); break; }
+
+            /* ---- group 1: r/m, imm ---- */
+            case 0x80: case 0x81: case 0x82: case 0x83: {
+                sz = (op == 0x81 || op == 0x83) ? 2 : 1;
+                MODRM_DECODE();
+                if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                b = (op == 0x81) ? FETCH16() : (op == 0x83) ? (DWORD)(USHORT)(short)(signed char)FETCH8() : FETCH8();
+                a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                r = alu_compute(mreg, a, b, sz, &ef);
+                if (mreg != ALU_CMP) {
+                    if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)r; else VI_R16(rm) = (USHORT)r; }
+                    else vi_wr(ea, sz, r, kind);
+                }
+                break;
+            }
+
+            /* ---- TEST / XCHG / MOV r/m,reg ---- */
+            case 0x84: case 0x85: case 0x86: case 0x87:
+            case 0x88: case 0x89: case 0x8A: case 0x8B: {
+                sz = (op & 1) ? 2 : 1;
+                MODRM_DECODE();
+                if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                b = (sz == 1) ? *vi_r8p(mreg) : VI_R16(mreg);
+                if (op <= 0x85) {
+                    a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                    (void)alu_compute(ALU_TEST, a, b, sz, &ef);
+                } else if (op <= 0x87) {
+                    a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                    if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)b; else VI_R16(rm) = (USHORT)b; }
+                    else vi_wr(ea, sz, b, kind);
+                    if (sz == 1) *vi_r8p(mreg) = (BYTE)a; else VI_R16(mreg) = (USHORT)a;
+                } else if (op <= 0x89) {        /* MOV r/m, reg */
+                    if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)b; else VI_R16(rm) = (USHORT)b; }
+                    else vi_wr(ea, sz, b, kind);
+                } else {                        /* MOV reg, r/m */
+                    a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                    if (sz == 1) *vi_r8p(mreg) = (BYTE)a; else VI_R16(mreg) = (USHORT)a;
+                }
+                break;
+            }
+            case 0x8D: {                        /* LEA r16, m */
+                MODRM_DECODE();
+                if (isreg) goto stop_op;
+                {   /* recompute the offset: ea = base + off */
+                    DWORD base = (seg != 0xFFFFFFFF) ? seg
+                               : ((rm == 2 || rm == 3 || (rm == 6 && mod != 0)) ? vi_get_ss_base() : ds);
+                    VI_R16(mreg) = (USHORT)(ea - base);
+                }
+                break;
+            }
+
+            case 0x90: break;
+            case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: {
+                USHORT t = VI_R16(0); VI_R16(0) = VI_R16(op & 7); VI_R16(op & 7) = t; break;
+            }
+            case 0x98: VI_R16(0) = (USHORT)(short)(signed char)*vi_r8p(0); break;
+            case 0x99: VI_R16(2) = (VI_R16(0) & 0x8000u) ? 0xFFFF : 0; break;
+
+            /* ---- MOV acc <-> moffs ---- */
+            case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
+                USHORT off = FETCH16();
+                sz = (op & 1) ? 2 : 1;
+                if (off == 0xFFFF && sz == 2) goto stop_mem;
+                ea = ((seg != 0xFFFFFFFF) ? seg : ds) + off;
+                if (!(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                if (op <= 0xA1) { a = vi_rd(ea, sz, kind); if (sz == 1) *vi_r8p(0) = (BYTE)a; else VI_R16(0) = (USHORT)a; }
+                else vi_wr(ea, sz, (sz == 1) ? *vi_r8p(0) : VI_R16(0), kind);
+                break;
+            }
+
+            /* ---- string ops (MOVS/STOS/LODS, REP for MOVS/STOS) ---- */
+            /* ---- LES / LDS r16, m16:16 ---- */
+            case 0xC4: case 0xC5: {
+                USHORT off, sel;
+                MODRM_DECODE();
+                if (isreg || ea > 0xFFFFFu - 3 || !(kind = vi_mem_kind(ea, 4))) goto stop_mem;
+                off = (USHORT)vi_rd(ea, 2, kind);
+                sel = (USHORT)vi_rd(ea + 2, 2, kind);
+                VI_R16(mreg) = off;
+                if (op == 0xC4) { es_sel = sel; es = (DWORD)sel << 4; seg_dirty |= 2; }
+                else            { ds_sel = sel; ds = (DWORD)sel << 4; seg_dirty |= 1; }
+                break;
+            }
+
+            case 0xA4: case 0xA5: case 0xAA: case 0xAB: case 0xAC: case 0xAD: {
+                int    step;
+                USHORT cnt;
+                DWORD  sbase = (seg != 0xFFFFFFFF) ? seg : ds;
+                sz   = (op & 1) ? 2 : 1;
+                step = (ef & 0x400u) ? -sz : sz;
+                if (rep && (op == 0xAC || op == 0xAD)) goto stop_op;
+                cnt = rep ? VI_R16(1) : 1;
+                while (cnt) {
+                    USHORT si = VI_R16(6), di = VI_R16(7);
+                    int ks = 0, kd = 0;
+                    if (op <= 0xA5 || op >= 0xAC) {
+                        if (si > 0xFFFF - (sz - 1) || !(ks = vi_mem_kind(sbase + si, sz))) goto stop_str;
+                    }
+                    if (op <= 0xAB) {
+                        if (di > 0xFFFF - (sz - 1) || !(kd = vi_mem_kind(es + di, sz))) goto stop_str;
+                    }
+                    if (op <= 0xA5) {
+                        vi_wr(es + di, sz, vi_rd(sbase + si, sz, ks), kd);
+                        VI_R16(6) = (USHORT)(si + step); VI_R16(7) = (USHORT)(di + step);
+                    } else if (op <= 0xAB) {
+                        vi_wr(es + di, sz, (sz == 1) ? *vi_r8p(0) : VI_R16(0), kd);
+                        VI_R16(7) = (USHORT)(di + step);
+                    } else {
+                        a = vi_rd(sbase + si, sz, ks);
+                        if (sz == 1) *vi_r8p(0) = (BYTE)a; else VI_R16(0) = (USHORT)a;
+                        VI_R16(6) = (USHORT)(si + step);
+                    }
+                    cnt--;
+                    if (rep) VI_R16(1) = cnt;
+                    n++;
+                    if (rep && cnt && (n >= VI_BUDGET || (*pNtVDMState & VDM_INTERRUPT_PENDING))) {
+                        ip = ip0;               /* resume the REP natively */
+                        goto out;
+                    }
+                }
+                break;
+            stop_str:
+                /* first element not executable: if nothing done yet treat
+                 * as a normal stop, else resume the REP at this element */
+                ip = ip0;
+                goto stop_mem_noip;
+            }
+
+            case 0xA8: case 0xA9: {
+                sz = (op & 1) ? 2 : 1;
+                b = (sz == 1) ? FETCH8() : FETCH16();
+                (void)alu_compute(ALU_TEST, (sz == 1) ? *vi_r8p(0) : VI_R16(0), b, sz, &ef);
+                break;
+            }
+            case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+                *vi_r8p(op & 7) = FETCH8(); break;
+            case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+                VI_R16(op & 7) = FETCH16(); break;
+
+            case 0xC6: case 0xC7: {
+                sz = (op & 1) ? 2 : 1;
+                MODRM_DECODE();
+                if (mreg != 0) goto stop_op;
+                b = (sz == 1) ? FETCH8() : FETCH16();
+                if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)b; else VI_R16(rm) = (USHORT)b; }
+                else { if (!(kind = vi_mem_kind(ea, sz))) goto stop_mem; vi_wr(ea, sz, b, kind); }
+                break;
+            }
+
+            /* ---- shifts / rotates ---- */
+            case 0xD0: case 0xD1: case 0xD2: case 0xD3: {
+                DWORD v; unsigned cnt;
+                sz = (op & 1) ? 2 : 1;
+                MODRM_DECODE();
+                cnt = (op <= 0xD1) ? 1 : *vi_r8p(1);
+                if (!(cnt & 0x1F)) break;          /* count 0: no access, no flags */
+                if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                v = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                (void)vi_shift(mreg, &v, cnt, sz, &ef);
+                if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)v; else VI_R16(rm) = (USHORT)v; }
+                else vi_wr(ea, sz, v, kind);
+                break;
+            }
+
+            /* ---- port I/O ---- */
+            case 0xE4: case 0xE5: case 0xEC: case 0xED: {
+                USHORT port = (op <= 0xE5) ? FETCH8() : VI_R16(2);
+                sz = (op & 1) ? 2 : 1;
+                a = vi_port_in(port, sz);
+                if (sz == 1) *vi_r8p(0) = (BYTE)a; else VI_R16(0) = (USHORT)a;
+                break;
+            }
+            case 0xE6: case 0xE7: case 0xEE: case 0xEF: {
+                USHORT port = (op <= 0xE7) ? FETCH8() : VI_R16(2);
+                sz = (op & 1) ? 2 : 1;
+                vi_port_out(port, sz, (sz == 1) ? *vi_r8p(0) : VI_R16(0));
+                if (port >= 0x3C0 && port <= 0x3CF) {
+                    haxm_vram_reeval_trap();
+                    if (!haxm_vram_is_trapped()) {
+                        n++;
+#if HAXM_VRAM_INTERP_STATS
+                        vi_st_trap++;
+#endif
+                        goto out;       /* aperture went flat: resume natively */
+                    }
+                }
+                break;
+            }
+
+            /* ---- group 3 / 4 / 5 subsets ---- */
+            case 0xF6: case 0xF7: {
+                sz = (op & 1) ? 2 : 1;
+                MODRM_DECODE();
+                if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                if (mreg >= 4) {
+                    /* MUL/IMUL/DIV/IDIV: CF/OF per spec for MUL/IMUL, other
+                     * flags left as they were (architecturally undefined).
+                     * A divide that would fault (#DE) is left to the guest. */
+                    if (sz == 1) {
+                        USHORT ax = VI_R16(0);
+                        if (mreg == 4) {
+                            ax = (USHORT)(*vi_r8p(0) * (BYTE)a);
+                            ef = (ax & 0xFF00u) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 5) {
+                            short pr = (short)((signed char)*vi_r8p(0) * (signed char)(BYTE)a);
+                            ax = (USHORT)pr;
+                            ef = (pr != (signed char)pr) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 6) {
+                            USHORT q;
+                            if (!(BYTE)a || (q = (USHORT)(ax / (BYTE)a)) > 0xFF) goto stop_op;
+                            ax = (USHORT)(((ax % (BYTE)a) << 8) | q);
+                        } else {
+                            LONG dv = (short)ax, ds_ = (signed char)(BYTE)a, q;
+                            if (!ds_) goto stop_op;
+                            q = dv / ds_;
+                            if (q < -128 || q > 127) goto stop_op;
+                            ax = (USHORT)((((BYTE)(dv % ds_)) << 8) | (BYTE)q);
+                        }
+                        VI_R16(0) = ax;
+                    } else {
+                        DWORD dxax = ((DWORD)VI_R16(2) << 16) | VI_R16(0), res;
+                        if (mreg == 4) {
+                            res = (DWORD)VI_R16(0) * (USHORT)a;
+                            ef = (res & 0xFFFF0000u) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 5) {
+                            LONG pr = (LONG)(short)VI_R16(0) * (LONG)(short)(USHORT)a;
+                            res = (DWORD)pr;
+                            ef = (pr != (short)pr) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 6) {
+                            DWORD q;
+                            if (!(USHORT)a || (q = dxax / (USHORT)a) > 0xFFFFu) goto stop_op;
+                            res = ((dxax % (USHORT)a) << 16) | q;
+                        } else {
+                            LONG dv = (LONG)dxax, ds_ = (short)(USHORT)a, q;
+                            if (!ds_ || (dv == (LONG)0x80000000 && ds_ == -1)) goto stop_op;
+                            q = dv / ds_;
+                            if (q < -32768 || q > 32767) goto stop_op;
+                            res = ((DWORD)(USHORT)(dv % ds_) << 16) | (USHORT)q;
+                        }
+                        VI_R16(0) = (USHORT)res;
+                        VI_R16(2) = (USHORT)(res >> 16);
+                    }
+                    break;
+                }
+                if (mreg <= 1) {                /* TEST (/1 is an alias) */
+                    b = (sz == 1) ? FETCH8() : FETCH16();
+                    (void)alu_compute(ALU_TEST, a, b, sz, &ef);
+                    break;
+                }
+                r = (mreg == 2) ? ~a : alu_compute(ALU_SUB, 0, a, sz, &ef);   /* NOT / NEG */
+                if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)r; else VI_R16(rm) = (USHORT)r; }
+                else vi_wr(ea, sz, r, kind);
+                break;
+            }
+            case 0xFE: case 0xFF: {
+                DWORD cf = ef & 1u;
+                sz = (op & 1) ? 2 : 1;
+                MODRM_DECODE();
+                if (op == 0xFF && (mreg == 2 || mreg == 4 || mreg == 6)) {
+                    USHORT t;
+                    if (!isreg && !(kind = vi_mem_kind(ea, 2))) goto stop_mem;
+                    if (mreg != 4) STK_CHECK_PUSH();
+                    t = isreg ? VI_R16(rm) : (USHORT)vi_rd(ea, 2, kind);
+                    if (mreg == 2)      { PUSH16(ip); ip = t; }
+                    else if (mreg == 4) ip = t;
+                    else                PUSH16(t);
+                    break;
+                }
+                if (mreg > 1) goto stop_op;
+                if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                r = alu_compute(mreg ? ALU_SUB : ALU_ADD, a, 1, sz, &ef);
+                ef = (ef & ~1u) | cf;
+                if (isreg) { if (sz == 1) *vi_r8p(rm) = (BYTE)r; else VI_R16(rm) = (USHORT)r; }
+                else vi_wr(ea, sz, r, kind);
+                break;
+            }
+
+            /* ---- interrupt flag ---- */
+            case 0xFA: ef &= ~0x200u; break;
+            case 0xFB:
+                sti_if = ef & 0x200u; sti_ip = ip0;
+                shadow = !sti_if;       /* shadow only when IF was clear */
+                ef |= 0x200u;
+                break;
+
+            /* ---- stack ---- */
+            case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
+                STK_CHECK_PUSH(); { USHORT v = VI_R16(op & 7); PUSH16(v); } break;
+            case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+                STK_CHECK_POP(0); { USHORT v = POP16(); VI_R16(op & 7) = v; } break;
+            case 0x06: STK_CHECK_PUSH(); PUSH16(es_sel); break;
+            case 0x0E: STK_CHECK_PUSH(); PUSH16(cs_sel); break;
+            case 0x16: STK_CHECK_PUSH(); PUSH16(vi_ss_sel); break;
+            case 0x1E: STK_CHECK_PUSH(); PUSH16(ds_sel); break;
+            case 0x07: STK_CHECK_POP(0); es_sel = POP16(); es = (DWORD)es_sel << 4; seg_dirty |= 2; break;
+            case 0x1F: STK_CHECK_POP(0); ds_sel = POP16(); ds = (DWORD)ds_sel << 4; seg_dirty |= 1; break;
+
+            /* ---- segment register moves (ES/DS loads only) ---- */
+            case 0x8C: {
+                USHORT sv;
+                MODRM_DECODE();
+                switch (mreg) {
+                case 0: sv = es_sel; break;
+                case 1: sv = cs_sel; break;
+                case 2: if (vi_get_ss_base() == 0xFFFFFFFF) goto stop_op; sv = vi_ss_sel; break;
+                case 3: sv = ds_sel; break;
+                default: goto stop_op;
+                }
+                if (isreg) VI_R16(rm) = sv;
+                else { if (!(kind = vi_mem_kind(ea, 2))) goto stop_mem; vi_wr(ea, 2, sv, kind); }
+                break;
+            }
+            case 0x8E: {
+                USHORT sv;
+                MODRM_DECODE();
+                if (mreg != 0 && mreg != 3) goto stop_op;
+                if (isreg) sv = VI_R16(rm);
+                else { if (!(kind = vi_mem_kind(ea, 2))) goto stop_mem; sv = (USHORT)vi_rd(ea, 2, kind); }
+                if (mreg == 0) { es_sel = sv; es = (DWORD)sv << 4; seg_dirty |= 2; }
+                else           { ds_sel = sv; ds = (DWORD)sv << 4; seg_dirty |= 1; }
+                break;
+            }
+
+            /* ---- near CALL / RET ---- */
+            case 0xE8: {
+                USHORT d = FETCH16();
+                STK_CHECK_PUSH(); PUSH16(ip); ip = (USHORT)(ip + d);
+                break;
+            }
+            case 0xC3: STK_CHECK_POP(0); ip = POP16(); break;
+
+            /* ---- far CALL / JMP / RETF (real mode: base = sel << 4) ---- */
+            case 0x9A: {
+                USHORT nip = FETCH16(), ncs = FETCH16();
+                DWORD  sb_ = vi_get_ss_base();
+                if (sb_ == 0xFFFFFFFF || VI_R16(4) < 4 ||
+                    vi_mem_kind(sb_ + (USHORT)(VI_R16(4) - 4), 4) != 1) goto stop_mem;
+                PUSH16(cs_sel); PUSH16(ip);
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                break;
+            }
+            case 0xEA: {
+                USHORT nip = FETCH16(), ncs = FETCH16();
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                break;
+            }
+            case 0xCB: case 0xCA: {
+                USHORT k = (op == 0xCA) ? FETCH16() : 0, nip, ncs;
+                STK_CHECK_POP(1);
+                nip = POP16(); ncs = POP16();
+                VI_R16(4) = (USHORT)(VI_R16(4) + k);
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                break;
+            }
+            case 0xC2: {
+                USHORT k = FETCH16();
+                STK_CHECK_POP(0); ip = POP16(); VI_R16(4) = (USHORT)(VI_R16(4) + k);
+                break;
+            }
+
+            case 0xF5: ef ^= 1u; break;
+            case 0xF8: ef &= ~1u; break;
+            case 0xF9: ef |= 1u; break;
+            case 0xFC: ef &= ~0x400u; break;
+            case 0xFD: ef |= 0x400u; break;
+
+            default:
+                goto stop_op;
+            }
+        }
+        n++;
+        continue;
+
+    stop_op:
+#if HAXM_VRAM_INTERP_STATS
+        vi_st_stop[op]++;
+#endif
+        ip = ip0;
+        goto stop_common;
+    stop_mem:
+        ip = ip0;
+    stop_mem_noip:
+#if HAXM_VRAM_INTERP_STATS
+        vi_st_mem++;
+#endif
+    stop_common:
+        /* Stopping right after an STI would let the VCPU inject before the
+         * instruction it protects (e.g. STI; HLT): hand the STI back to the
+         * guest instead.  It changed nothing but IF. */
+        if (sh && ip == ip0) {
+            ip = sti_ip;
+            ef = (ef & ~0x200u) | sti_if;
+            n--;
+        }
+        goto out;
+    }
+#if HAXM_VRAM_INTERP_STATS
+    if (n >= VI_BUDGET) vi_st_budget++;
+#endif
+
+out:
+#undef FETCH8
+#undef FETCH16
+#undef MODRM_DECODE
+#undef STK_CHECK_PUSH
+#undef STK_CHECK_POP
+#undef PUSH16
+#undef POP16
+    if (n) {
+        state._eip    = (state._eip & 0xFFFF0000u) | ip;
+        state._eflags = ef;
+        if (seg_dirty & 1) vi_set_seg(&state._ds, ds_sel);
+        if (seg_dirty & 2) vi_set_seg(&state._es, es_sel);
+        if (seg_dirty & 4) vi_set_seg(&state._cs, cs_sel);
+    }
+#if HAXM_VRAM_INTERP_STATS
+    vi_st_runs++;
+    vi_st_insns += n;
+    vi_stats_report();
+#endif
+    return n;
+}
+#endif /* HAXM_VRAM_INTERP */
+
 EXPORT
 VOID
 cpu_simulate(
@@ -824,10 +1682,30 @@ Return Value:
         if (tunnel->_exit_status == HAX_EXIT_FAST_MMIO)
         {
             hax_handle_fastmmio((struct hax_fastmmio *)iobuf);
+#if HAXM_VRAM_INTERP
+            /* Ask the driver to stop once it has finished this instruction,
+             * so the code after it can run in vram_interp_run().  The real-
+             * mode test uses the last fetched CR0 (refreshed on every slow
+             * exit and every MMIO_DONE); vram_interp_run re-checks it. */
+            if (g_haxm_mmio_done_exit && !(state._cr0 & 1u) && haxm_vram_is_trapped())
+                tunnel->mmio_done_exit = 1;
+#endif
             if ((++g_fastmmio_burst & 0xFF) == 0)
                 haxm_sync_vram();
             continue;
         }
+#if HAXM_VRAM_INTERP
+        /* The trapped instruction is finished, the guest not yet resumed:
+         * continue it here while it keeps to simple real-mode code. */
+        if (tunnel->_exit_status == HAX_EXIT_MMIO_DONE)
+        {
+            if (DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL) &&
+                vram_interp_run() &&
+                !DeviceIoControl(hVCPU, HAX_VCPU_SET_REGS, &state, sizeof(state), NULL, 0, &bytes, NULL))
+                haxmvm_panic("HAXM cannot set CPU state (VRAM interpreter)");
+            continue;
+        }
+#endif
         /* Batched REP MOVS/STOS into VRAM: kernel already retired the insn, we
          * just move the data.  Like FAST_MMIO it needs only the io_buf. */
         if (tunnel->_exit_status == HAX_EXIT_STRING_MMIO)

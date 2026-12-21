@@ -597,6 +597,7 @@ static DWORD    s_vram_map_size = 0;
 int             g_video_strategy = 1;
 
 static BOOL vram_is_trapped(void) { return s_vram_trapped; }
+GLOBAL BOOL haxm_vram_is_trapped(VOID) { return s_vram_trapped; }   /* monitor.c VRAM interpreter */
 
 /* Issue HAX_VM_IOCTL_SET_RAM for the regen aperture: FAULTISMMIO (per-access
  * trap) when `trap`, else flat R/W RAM.  Same pa/size/va either way. */
@@ -701,6 +702,7 @@ static void vram_reeval_trap(void)
     if (s_vram_map_size)
         vram_apply_mapping(s_vram_map_lo, s_vram_map_size, FALSE);
 }
+GLOBAL VOID haxm_vram_reeval_trap(VOID) { vram_reeval_trap(); }   /* monitor.c VRAM interpreter */
 
 /* Enable full-CVIDC (strategy 3) for a planar-font TSR such as spdos/WPS.
  *

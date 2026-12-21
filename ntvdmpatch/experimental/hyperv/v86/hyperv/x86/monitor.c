@@ -2844,8 +2844,8 @@ static int vi_cond(int cc, DWORD f)
     return (cc & 1) ? !r : r;
 }
 
-/* shift/rotate group 2 (/0 ROL /1 ROR /4 SHL /5 SHR /6 SAL /7 SAR).
- * Returns FALSE for RCL/RCR. */
+/* shift/rotate group 2 (/0 ROL /1 ROR /2 RCL /3 RCR /4 SHL /5 SHR /6 SAL
+ * /7 SAR).  Always returns TRUE. */
 static BOOL vi_shift(int op, DWORD *val, unsigned cnt, int sz, DWORD *ef)
 {
     DWORD  bits = sz * 8, mask = (sz == 1) ? 0xFFu : 0xFFFFu, sign = (sz == 1) ? 0x80u : 0x8000u;
@@ -2853,8 +2853,21 @@ static BOOL vi_shift(int op, DWORD *val, unsigned cnt, int sz, DWORD *ef)
     int    cf = 0, of;
 
     cnt &= 0x1F;
-    if (op == 2 || op == 3) return FALSE;
     if (!cnt) return TRUE;
+    if (op == 2 || op == 3) {           /* RCL / RCR: rotate through CF */
+        unsigned c = cnt % (bits + 1), i;
+        cf = f & 1;
+        for (i = 0; i < c; i++) {
+            if (op == 2) { int nc = (v & sign) != 0; v = ((v << 1) | (DWORD)cf) & mask; cf = nc; }
+            else         { int nc = v & 1; v = (v >> 1) | (cf ? sign : 0); cf = nc; }
+        }
+        if (!c) return TRUE;            /* count multiple of width+1: no change */
+        of = (op == 2) ? (((v & sign) != 0) ^ cf)
+                       : (((v & sign) != 0) ^ ((v & (sign >> 1)) != 0));
+        f = (f & ~0x801u) | (cf ? 1u : 0) | (of ? 0x800u : 0);
+        *val = v; *ef = f;
+        return TRUE;
+    }
     switch (op) {
     case 0: { unsigned c = cnt % bits; v = ((v << c) | (v >> ((bits - c) % bits))) & mask;
               cf = v & 1; of = ((v & sign) != 0) ^ cf;
@@ -2898,7 +2911,8 @@ static ULONG vram_interp_run(void)
     DWORD ef = state._eflags;
     ULONG n = 0;
     USHORT ds_sel = state._ds.selector, es_sel = state._es.selector;
-    int    seg_dirty = 0;               /* 1 = DS, 2 = ES changed */
+    USHORT cs_sel = state._cs.selector;
+    int    seg_dirty = 0;               /* 1 = DS, 2 = ES, 4 = CS changed */
     int    shadow = 0;                  /* STI: no interrupt before the next insn */
     USHORT sti_ip = 0;                  /* where that STI was, to undo it */
     DWORD  sti_if = 0;                  /* IF before it */
@@ -2930,6 +2944,7 @@ static ULONG vram_interp_run(void)
             if (op == 0x36) { seg = vi_get_ss_base(); if (seg == 0xFFFFFFFF) goto stop_op; ip++; continue; }
             if (op == 0x3E) { seg = ds; ip++; continue; }
             if (op == 0xF3) { rep = 1; ip++; continue; }
+            if (op == 0xF2) { rep = 2; ip++; continue; }   /* REPNE: = REP for MOVS/STOS/LODS */
             break;
         }
         ip++;
@@ -3115,6 +3130,19 @@ static ULONG vram_interp_run(void)
             }
 
             /* ---- string ops (MOVS/STOS/LODS, REP for MOVS/STOS) ---- */
+            /* ---- LES / LDS r16, m16:16 ---- */
+            case 0xC4: case 0xC5: {
+                USHORT off, sel;
+                MODRM_DECODE();
+                if (isreg || ea > 0xFFFFFu - 3 || !(kind = vi_mem_kind(ea, 4))) goto stop_mem;
+                off = (USHORT)vi_rd(ea, 2, kind);
+                sel = (USHORT)vi_rd(ea + 2, 2, kind);
+                VI_R16(mreg) = off;
+                if (op == 0xC4) { es_sel = sel; es = (DWORD)sel << 4; seg_dirty |= 2; }
+                else            { ds_sel = sel; ds = (DWORD)sel << 4; seg_dirty |= 1; }
+                break;
+            }
+
             case 0xA4: case 0xA5: case 0xAA: case 0xAB: case 0xAC: case 0xAD: {
                 int    step;
                 USHORT cnt;
@@ -3185,7 +3213,6 @@ static ULONG vram_interp_run(void)
                 DWORD v; unsigned cnt;
                 sz = (op & 1) ? 2 : 1;
                 MODRM_DECODE();
-                if (mreg == 2 || mreg == 3) goto stop_op;
                 cnt = (op <= 0xD1) ? 1 : *vi_r8p(1);
                 if (!(cnt & 0x1F)) break;          /* count 0: no access, no flags */
                 if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
@@ -3225,10 +3252,59 @@ static ULONG vram_interp_run(void)
             case 0xF6: case 0xF7: {
                 sz = (op & 1) ? 2 : 1;
                 MODRM_DECODE();
-                if (mreg == 1 || mreg >= 4) goto stop_op;
                 if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
                 a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
-                if (mreg == 0) {
+                if (mreg >= 4) {
+                    /* MUL/IMUL/DIV/IDIV: CF/OF per spec for MUL/IMUL, other
+                     * flags left as they were (architecturally undefined).
+                     * A divide that would fault (#DE) is left to the guest. */
+                    if (sz == 1) {
+                        USHORT ax = VI_R16(0);
+                        if (mreg == 4) {
+                            ax = (USHORT)(*vi_r8p(0) * (BYTE)a);
+                            ef = (ax & 0xFF00u) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 5) {
+                            short pr = (short)((signed char)*vi_r8p(0) * (signed char)(BYTE)a);
+                            ax = (USHORT)pr;
+                            ef = (pr != (signed char)pr) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 6) {
+                            USHORT q;
+                            if (!(BYTE)a || (q = (USHORT)(ax / (BYTE)a)) > 0xFF) goto stop_op;
+                            ax = (USHORT)(((ax % (BYTE)a) << 8) | q);
+                        } else {
+                            LONG dv = (short)ax, ds_ = (signed char)(BYTE)a, q;
+                            if (!ds_) goto stop_op;
+                            q = dv / ds_;
+                            if (q < -128 || q > 127) goto stop_op;
+                            ax = (USHORT)((((BYTE)(dv % ds_)) << 8) | (BYTE)q);
+                        }
+                        VI_R16(0) = ax;
+                    } else {
+                        DWORD dxax = ((DWORD)VI_R16(2) << 16) | VI_R16(0), res;
+                        if (mreg == 4) {
+                            res = (DWORD)VI_R16(0) * (USHORT)a;
+                            ef = (res & 0xFFFF0000u) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 5) {
+                            LONG pr = (LONG)(short)VI_R16(0) * (LONG)(short)(USHORT)a;
+                            res = (DWORD)pr;
+                            ef = (pr != (short)pr) ? (ef | 0x801u) : (ef & ~0x801u);
+                        } else if (mreg == 6) {
+                            DWORD q;
+                            if (!(USHORT)a || (q = dxax / (USHORT)a) > 0xFFFFu) goto stop_op;
+                            res = ((dxax % (USHORT)a) << 16) | q;
+                        } else {
+                            LONG dv = (LONG)dxax, ds_ = (short)(USHORT)a, q;
+                            if (!ds_ || (dv == (LONG)0x80000000 && ds_ == -1)) goto stop_op;
+                            q = dv / ds_;
+                            if (q < -32768 || q > 32767) goto stop_op;
+                            res = ((DWORD)(USHORT)(dv % ds_) << 16) | (USHORT)q;
+                        }
+                        VI_R16(0) = (USHORT)res;
+                        VI_R16(2) = (USHORT)(res >> 16);
+                    }
+                    break;
+                }
+                if (mreg <= 1) {                /* TEST (/1 is an alias) */
                     b = (sz == 1) ? FETCH8() : FETCH16();
                     (void)alu_compute(ALU_TEST, a, b, sz, &ef);
                     break;
@@ -3276,7 +3352,7 @@ static ULONG vram_interp_run(void)
             case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
                 STK_CHECK_POP(0); { USHORT v = POP16(); VI_R16(op & 7) = v; } break;
             case 0x06: STK_CHECK_PUSH(); PUSH16(es_sel); break;
-            case 0x0E: STK_CHECK_PUSH(); PUSH16(state._cs.selector); break;
+            case 0x0E: STK_CHECK_PUSH(); PUSH16(cs_sel); break;
             case 0x16: STK_CHECK_PUSH(); PUSH16(vi_ss_sel); break;
             case 0x1E: STK_CHECK_PUSH(); PUSH16(ds_sel); break;
             case 0x07: STK_CHECK_POP(0); es_sel = POP16(); es = (DWORD)es_sel << 4; seg_dirty |= 2; break;
@@ -3288,7 +3364,7 @@ static ULONG vram_interp_run(void)
                 MODRM_DECODE();
                 switch (mreg) {
                 case 0: sv = es_sel; break;
-                case 1: sv = state._cs.selector; break;
+                case 1: sv = cs_sel; break;
                 case 2: if (vi_get_ss_base() == 0xFFFFFFFF) goto stop_op; sv = vi_ss_sel; break;
                 case 3: sv = ds_sel; break;
                 default: goto stop_op;
@@ -3315,6 +3391,30 @@ static ULONG vram_interp_run(void)
                 break;
             }
             case 0xC3: STK_CHECK_POP(0); ip = POP16(); break;
+
+            /* ---- far CALL / JMP / RETF (real mode: base = sel << 4) ---- */
+            case 0x9A: {
+                USHORT nip = FETCH16(), ncs = FETCH16();
+                DWORD  sb_ = vi_get_ss_base();
+                if (sb_ == 0xFFFFFFFF || VI_R16(4) < 4 ||
+                    vi_mem_kind(sb_ + (USHORT)(VI_R16(4) - 4), 4) != 1) goto stop_mem;
+                PUSH16(cs_sel); PUSH16(ip);
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                break;
+            }
+            case 0xEA: {
+                USHORT nip = FETCH16(), ncs = FETCH16();
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                break;
+            }
+            case 0xCB: case 0xCA: {
+                USHORT k = (op == 0xCA) ? FETCH16() : 0, nip, ncs;
+                STK_CHECK_POP(1);
+                nip = POP16(); ncs = POP16();
+                VI_R16(4) = (USHORT)(VI_R16(4) + k);
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                break;
+            }
             case 0xC2: {
                 USHORT k = FETCH16();
                 STK_CHECK_POP(0); ip = POP16(); VI_R16(4) = (USHORT)(VI_R16(4) + k);
@@ -3375,6 +3475,7 @@ out:
         MARK(REG_GROUP_GPRS);
         if (seg_dirty & 1) vi_set_seg(WHvX64RegisterDs, &state._ds, ds_sel);
         if (seg_dirty & 2) vi_set_seg(WHvX64RegisterEs, &state._es, es_sel);
+        if (seg_dirty & 4) vi_set_seg(WHvX64RegisterCs, &state._cs, cs_sel);
     }
 #if WHP_VRAM_INTERP_STATS
     vi_st_runs++;
