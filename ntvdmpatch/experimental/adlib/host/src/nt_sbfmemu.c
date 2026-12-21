@@ -126,7 +126,7 @@ enum
 
 #if OPT_ADLIB_EMULATOR
 // Buffer format
-#define kBitsPerChannel 8U              // Output format
+#define kBitsPerChannel 16U             // Output format (was 8U: 8-bit quantization = constant audible hiss)
 #define kChannels 2U
 //#define OPT_FIXED_SAMPLE_RATE 8192U     // Power of 2 for efficient arithmetic
 
@@ -140,7 +140,7 @@ enum
 #if OPT_FIXED_SAMPLE_RATE
   kOutputBufferSize     = (kBufferMaxMs * kBytesPerSample * OPT_FIXED_SAMPLE_RATE) / 1000,
 #else
-  kDefaultSampleRate    = 8192,
+  kDefaultSampleRate    = 44100,        // was 8192 (aliasing); envelopes/LFO scale with SAMPLE_RATE
 #endif
 
   kSilence              = kBitsPerChannel <= 8 ? 0x80 : 0x0000,
