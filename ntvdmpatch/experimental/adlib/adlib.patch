@@ -14,7 +14,7 @@
 < REM                 6 - SOund Blaster 16/AWE 32/32/64
 ---
 > REM                 6 - Sound Blaster 16/AWE 32/32/64
-34,36c35,40
+34,36c35,43
 < REM    match the real hardware setting.)  NTVDM supports Sound Blaster 2.0 only.
 < REM    The T switch must be set to 3, if specified.
 < SET BLASTER=A220 I5 D1 P330 T3
@@ -23,9 +23,12 @@
 > REM    if T is 6 and a Sound Blaster 2.0 for any other T value.  Without H,
 > REM    the Sound Blaster 16 transfers 16-bit sound over the 8-bit DMA channel.
 > REM    (Setting NTVDM_SB_LEGACY=1 selects the old DSP engine, which is always
-> REM    a Sound Blaster 2.0.)
+> REM    a Sound Blaster 2.0.)  CONFIG.NT drivers are loaded before this line
+> REM    takes effect; until then NTVDM emulates a Sound Blaster 16 at
+> REM    A220 I5 D1 H5.  Creative's DOS drivers (CTSB16.SYS, CTMMSYS.SYS) can
+> REM    therefore be loaded in CONFIG.NT.
 > SET BLASTER=A220 I5 D1 H5 P330 T6
-38c42
+38c45
 < REM To disable the sound blaster 2.0 support on NTVDM, specify an invalid
 ---
 > REM To disable the sound blaster support on NTVDM, specify an invalid
@@ -37,22 +40,25 @@
 > TIMEGETTIMEPROC          timeGetTimeProc;
 > 
 > 
-57a63,66
+57a63,67
 > extern ULONG  SbCardType;       // BLASTER Tx (nt_sbstream.c): 6 = SB16
 > extern USHORT SbHdmaChannel;    // BLASTER Hx, 0xFFFF = none
 > VOID SbStreamAckIrq16(VOID);
+> VOID SbStreamRearm(VOID);
 > static BOOL bPort2xF = FALSE;   // SB16 16-bit IRQ acknowledge port hooked
-260a270,273
+260a271,274
 >     timeKillEventProc = (TIMEKILLEVENTPROC) GetProcAddress(hWinmm, "timeKillEvent");
 >     timeSetEventProc = (TIMESETEVENTPROC) GetProcAddress(hWinmm, "timeSetEvent");
 >     timeGetTimeProc = (TIMEGETTIMEPROC) GetProcAddress(hWinmm, "timeGetTime");
 > 
-269c282,283
+269c283,284
 <         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc) {
 ---
 >         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc &&
 > 		timeKillEventProc && timeSetEventProc && timeGetTimeProc) {
-518a533,539
+329a345
+>     SbStreamRearm();            // DSP engine restarts with the next DSP reset
+518a535,541
 >     // SB16 16-bit IRQ acknowledge (2xFh). Optional: reads return FFh
 >     // unless the card is an SB16.
 >     //
@@ -60,12 +66,12 @@
 >     bPort2xF = ConnectPorts(BasePort + 0xF, BasePort + 0xF);
 > 
 >     //
-554a576,579
+554a578,581
 >     if (bPort2xF) {
 >         DisconnectPorts(BasePort + 0xF, BasePort + 0xF);
 >         bPort2xF = FALSE;
 >     }
-634a660,668
+634a662,670
 >     case 0xF:
 >         //
 >         // SB16: reading 2xFh acknowledges the 16-bit DMA interrupt.
@@ -75,42 +81,68 @@
 > 
 > 	case 0x0:
 > 	case 0x2:
-668a703
+668a705
 > 	case ADLIB_STATUS_PORT+2:
-736a772
+736a774
 > 	case 0x0:
-740a777,779
+740a779,781
 > 	case 0x02:
 >         port = ADLIB_REGISTER_SELECT_PORT+2;
 >         break;
-741a781,782
+741a783,784
 > 	case 0x1:
 > 	case 0x3:
-833a875,879
+833a877,881
 > 	case ADLIB_REGISTER_SELECT_PORT+2:
 >         DisplaySbMode(DISPLAY_ADLIB);
 >         FMRegisterSelectWord(data);
 >         break;
 > 
-834a881
+834a883
 > 	case ADLIB_DATA_PORT+2:
-896a944,945
+895c944
+<     USHORT tmp;
+---
+>     unsigned int tmp;               // sscanf %x/%u store an int
+896a946,947
 >     ULONG cardType = 3;             // no Tx: SB 2.0
 >     USHORT hdma = 0xFFFF;           // no Hx: no 16-bit channel
-942a992,1003
+922c973
+<                 basePort = tmp;
+---
+>                 basePort = (WORD)tmp;
+927,928c978,982
+<             if (sscanf(&Buffer[++i], "%x", &tmp) == 1) {
+<                 SbDmaChannel = tmp;
+---
+>             //
+>             // I, D, H and T are decimal (I10), A and P hexadecimal.
+>             //
+>             if (sscanf(&Buffer[++i], "%u", &tmp) == 1) {
+>                 SbDmaChannel = (USHORT)tmp;
+933,934c987,988
+<             if (sscanf(&Buffer[++i], "%x", &tmp) == 1) {
+<                 SbInterrupt = tmp;
+---
+>             if (sscanf(&Buffer[++i], "%u", &tmp) == 1) {
+>                 SbInterrupt = (USHORT)tmp;
+940c994,1006
+<                 mpuBasePort = tmp;
+---
+>                 mpuBasePort = (WORD)tmp;
+>             }
+>             break;
 >         case 'H':
 >         case 'h':
->             if (sscanf(&Buffer[++i], "%x", &tmp) == 1 && tmp < 8) {
->                 hdma = tmp;
+>             if (sscanf(&Buffer[++i], "%u", &tmp) == 1 && tmp < 8) {
+>                 hdma = (USHORT)tmp;
 >             }
 >             break;
 >         case 'T':
 >         case 't':
->             if (sscanf(&Buffer[++i], "%x", &tmp) == 1) {
+>             if (sscanf(&Buffer[++i], "%u", &tmp) == 1) {
 >                 cardType = tmp;
->             }
->             break;
-956,957c1017,1020
+956,957c1022,1025
 <     dprintf2(("Base %x, DMA %x, INT %x, MPU %x",
 <                basePort, SbDmaChannel, SbInterrupt, mpuBasePort));
 ---

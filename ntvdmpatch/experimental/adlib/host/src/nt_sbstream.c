@@ -38,8 +38,11 @@
 *    5-7; the 16-bit IRQ is acknowledged through 2xFh. The CT1745 mixer
 *    lives in nt_sbmxr.c. The output stream is stereo; SB Pro stereo
 *    (mixer 0Eh bit 1) applies to the 8-bit commands in SB16 mode.
-*    Recording is not emulated: input transfers consume DMA and raise
-*    their IRQs at the programmed rate but write nothing to guest memory.
+*    Recording (SB16 Bxh/Cxh with bit 3, classic 24h/2Ch/98h/99h, SB Pro
+*    stereo input A8h) captures from the default waveIn device at 44.1 kHz
+*    stereo and writes the resampled data through the DMA channel; without
+*    a recording device silence is written. The device is opened on the
+*    first input transfer and closed after SBS_IN_IDLE_MS without one.
 *
 *    Environment:
 *      NTVDM_SB_LEGACY=1     use the original NT engine instead
@@ -98,10 +101,13 @@ extern UINT     WaveOutDevice;
 // Card type from BLASTER Tx (set by nt_sb.c): 6 = SB16, anything else is
 // the classic SB 2.0. SbHdmaChannel is BLASTER Hx (0xFFFF = none: 16-bit
 // transfers then use the 8-bit channel, like a ViBRA without high DMA).
+// BLASTER is read when the first command starts, i.e. after the CONFIG.NT
+// drivers (Creative's CTSB16.SYS checks for an SB16 at load time); until
+// then the card is an SB16 with H5, the default of AUTOEXEC.NT.
 //
 
-ULONG           SbCardType = 3;
-USHORT          SbHdmaChannel = 0xFFFF;
+ULONG           SbCardType = 6;
+USHORT          SbHdmaChannel = 5;
 
 #define SBS_IRQ8            1           // 8-bit DMA / F2h IRQ, ack via 2xEh
 #define SBS_IRQ16           2           // 16-bit DMA / F3h IRQ, ack via 2xFh
@@ -135,6 +141,8 @@ typedef struct {
 typedef MMRESULT (WINAPI *TIMEPERIODPROC)(UINT);
 
 static BOOL             SbsInitDone = FALSE;
+static BOOL             SbsCsInit = FALSE;      // critical sections created
+static BOOL             SbsStuck = FALSE;       // engine thread did not stop
 static BOOL             SbsOn = FALSE;          // engine in use
 static CRITICAL_SECTION SbsLock;
 static HANDLE           SbsThread = NULL;
@@ -190,6 +198,36 @@ static USHORT           SbsXferDma = 1;
 static BYTE             SbsXferKind = SBS_IRQ8;
 static ULONG            SbsRate41 = 22050;      // DSP 41h/42h sample rate
 static BOOL             SbsProStereo = FALSE;   // mixer 0Eh bit 1
+static BOOL             SbsInStereo = FALSE;    // DSP A8h (A0h: mono)
+
+//
+// Recording (engine thread only, except SbsInFailed, cleared on reset).
+//
+
+#define SBS_IN_HDRS         8
+#define SBS_IN_HDR_FRAMES   882                 // 20 ms
+#define SBS_IN_RING         32768               // frames, power of 2
+#define SBS_IN_IDLE_MS      2000
+
+typedef MMRESULT (WINAPI *WIOPENPROC)(HWAVEIN *, UINT, WAVEFORMATEX *, DWORD, DWORD, DWORD);
+typedef MMRESULT (WINAPI *WIHDRPROC)(HWAVEIN, LPWAVEHDR, UINT);
+typedef MMRESULT (WINAPI *WIDEVPROC)(HWAVEIN);
+
+static WIOPENPROC       WiOpen;
+static WIHDRPROC        WiPrepare, WiUnprepare, WiAdd;
+static WIDEVPROC        WiStart, WiReset, WiClose;
+static HWAVEIN          SbsIn = NULL;
+static WAVEHDR          SbsInHdr[SBS_IN_HDRS];
+static SHORT           *SbsInPcm = NULL;
+static ULONG            SbsInNext = 0;          // next header to complete
+static SHORT            SbsInRing[SBS_IN_RING * 2];
+static ULONG            SbsInW = 0;             // frames written (wraps)
+static ULONG            SbsInR = 0;             // frames read
+static ULONG            SbsInAcc = 0;
+static LONG             SbsInL = 0, SbsInRr = 0;  // last frame read
+static volatile BOOL    SbsInFailed = FALSE;    // no device: write silence
+static LONGLONG         SbsInUsedQpc = 0;
+static ULONG            StInFrames, StInUnder;
 
 //
 // SB16 DSP command parameters and the DSP read queue (E1h/E3h replies),
@@ -233,6 +271,7 @@ static LONGLONG         SbsIrqQpc = 0;
 static LONGLONG         SbsAckQpc = 0;          // when the last IRQ was acknowledged
 static LONG volatile    SbsEoiSeen = 0;         // EOI on the SB line since the last raise
 static BOOL             SbsIrqQueue = TRUE;     // NTVDM_SB_IRQQUEUE=0: drop like a real SB
+static int              SbsHookLine = -1;       // line the EOI hook is registered on
 
 //
 // Guest-paced delivery (NTVDM_SB_EOIGAP_MS). The block-end clock does not
@@ -352,6 +391,33 @@ SbsEnvUlong(
 }
 
 //
+// The SB's IRQ as a line of the two 8259s: BLASTER I2 is IRQ 9 on an AT
+// (the cascade input), I8-I15 are on the slave.
+//
+
+static int
+SbsIrqLine(
+    VOID
+    )
+{
+    return SbInterrupt == 2 ? 9 : (int)(SbInterrupt & 15);
+}
+
+static VOID
+SbsHwInt(
+    VOID
+    )
+{
+    int line = SbsIrqLine();
+
+    if (line >= 8) {
+        ica_hw_interrupt(ICA_SLAVE, line - 8, 1);
+    } else {
+        ica_hw_interrupt(ICA_MASTER, line, 1);
+    }
+}
+
+//
 // Raise the SB IRQ unless one is still pending (unacknowledged).
 // Must not be called with SbsLock held.
 //
@@ -397,7 +463,7 @@ SbsRaiseIrq(
     SbsInjQpc = 0;
     InterlockedExchange((LONG *)&SbsEoiSeen, 0);
     SbsEoiNoted = FALSE;
-    ica_hw_interrupt(ICA_MASTER, SbInterrupt, 1);
+    SbsHwInt();
     LeaveCriticalSection(&SbsIrqLock);
 }
 
@@ -454,7 +520,7 @@ SbsReplayIrq(
         StReplay++;
         InterlockedExchange((LONG *)&SbsEoiSeen, 0);
         SbsEoiNoted = FALSE;
-        ica_hw_interrupt(ICA_MASTER, SbInterrupt, 1);
+        SbsHwInt();
     }
     LeaveCriticalSection(&SbsIrqLock);
 }
@@ -564,6 +630,43 @@ SbsDmaGet(
     return TRUE;
 }
 
+//
+// Write one DMA unit (input transfers): byte, or word on a 16-bit channel.
+//
+
+static BOOL
+SbsDmaPut(
+    SBS_DMA *d,
+    WORD w
+    )
+{
+    if (d->masked || d->base == NULL) {
+        return FALSE;
+    }
+    if (d->wide) {
+        d->base[(ULONG)d->addr * 2] = LOBYTE(w);
+        d->base[(ULONG)d->addr * 2 + 1] = HIBYTE(w);
+    } else {
+        d->base[d->addr] = LOBYTE(w);
+    }
+    d->addr++;
+    d->count--;
+    d->dirty = TRUE;
+    if (d->count == 0xFFFF) {
+        d->tc = TRUE;
+        if (d->autoinit) {
+            d->addr = ((WORD)d->dcp->base_address[d->ch][1] << 8) |
+                      (WORD)d->dcp->base_address[d->ch][0];
+            d->count = ((WORD)d->dcp->base_count[d->ch][1] << 8) |
+                       (WORD)d->dcp->base_count[d->ch][0];
+        } else {
+            d->masked = TRUE;
+            d->nowMasked = TRUE;
+        }
+    }
+    return TRUE;
+}
+
 static VOID
 SbsDmaStore(
     SBS_DMA *d
@@ -598,6 +701,12 @@ SbsOpenWave(
     WAVEFORMATEX wfx;
     ULONG i;
     MMRESULT rc;
+
+    SbsHdrIdx = SbsHdrFill = 0;
+    SbsGenerated = SbsSubmitted = 0;
+    SbsLastPos = 0;
+    SbsDevPos64 = 0;
+    SbsPosQpc = 0;
 
     SbsPcm = (SHORT *)VirtualAlloc(NULL,
                                    SBS_NUM_HDRS * SBS_HDR_SAMPLES * 2 * sizeof(SHORT),
@@ -762,6 +871,188 @@ SbsPut(
 
 /*****************************************************************************
 *
+*    Recording device (engine thread)
+*
+*****************************************************************************/
+
+static VOID
+SbsInClose(
+    VOID
+    )
+{
+    ULONG i;
+
+    if (SbsIn != NULL) {
+        WiReset(SbsIn);
+        for (i = 0; i < SBS_IN_HDRS; i++) {
+            WiUnprepare(SbsIn, &SbsInHdr[i], sizeof(WAVEHDR));
+        }
+        WiClose(SbsIn);
+        SbsIn = NULL;
+    }
+    if (SbsInPcm != NULL) {
+        VirtualFree(SbsInPcm, 0, MEM_RELEASE);
+        SbsInPcm = NULL;
+    }
+}
+
+static BOOL
+SbsInOpen(
+    VOID
+    )
+{
+    WAVEFORMATEX wfx;
+    ULONG i;
+
+    if (WiOpen == NULL) {
+        return FALSE;
+    }
+    SbsInPcm = (SHORT *)VirtualAlloc(NULL,
+                                     SBS_IN_HDRS * SBS_IN_HDR_FRAMES * 2 * sizeof(SHORT),
+                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (SbsInPcm == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(&wfx, sizeof(wfx));
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 2;
+    wfx.nSamplesPerSec = SBS_OUT_RATE;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 4;
+    wfx.nAvgBytesPerSec = SBS_OUT_RATE * 4;
+    if (WiOpen(&SbsIn, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        SbsIn = NULL;
+        SbsInClose();
+        return FALSE;
+    }
+    for (i = 0; i < SBS_IN_HDRS; i++) {
+        RtlZeroMemory(&SbsInHdr[i], sizeof(WAVEHDR));
+        SbsInHdr[i].lpData = (LPSTR)(SbsInPcm + i * SBS_IN_HDR_FRAMES * 2);
+        SbsInHdr[i].dwBufferLength = SBS_IN_HDR_FRAMES * 4;
+        WiPrepare(SbsIn, &SbsInHdr[i], sizeof(WAVEHDR));
+        WiAdd(SbsIn, &SbsInHdr[i], sizeof(WAVEHDR));
+    }
+    SbsInNext = 0;
+    SbsInW = SbsInR = 0;
+    if (WiStart(SbsIn) != MMSYSERR_NOERROR) {
+        SbsInClose();
+        return FALSE;
+    }
+    return TRUE;
+}
+
+//
+// Open the device while input transfers run, close it when idle, and move
+// completed capture buffers into the ring.
+//
+
+static VOID
+SbsInService(
+    LONGLONG now
+    )
+{
+    WAVEHDR *h;
+    SHORT *src;
+    ULONG n, i;
+
+    if (SbsState == SBS_RUN && SbsXferIn) {
+        SbsInUsedQpc = now;
+        if (SbsIn == NULL && !SbsInFailed && !SbsInOpen()) {
+            SbsInFailed = TRUE;
+            dprintf1(("SBS: no recording device, recording silence"));
+        }
+    } else if (SbsIn != NULL && now - SbsInUsedQpc > SbsMsToQpc(SBS_IN_IDLE_MS)) {
+        SbsInClose();
+    }
+    if (SbsIn == NULL) {
+        return;
+    }
+    for (;;) {
+        h = &SbsInHdr[SbsInNext];
+        if (!(h->dwFlags & WHDR_DONE)) {
+            break;
+        }
+        n = h->dwBytesRecorded / 4;
+        src = (SHORT *)h->lpData;
+        for (i = 0; i < n; i++) {
+            SbsInRing[(SbsInW & (SBS_IN_RING - 1)) * 2] = src[i * 2];
+            SbsInRing[(SbsInW & (SBS_IN_RING - 1)) * 2 + 1] = src[i * 2 + 1];
+            SbsInW++;
+        }
+        h->dwFlags &= ~WHDR_DONE;
+        h->dwBytesRecorded = 0;
+        WiAdd(SbsIn, h, sizeof(WAVEHDR));
+        SbsInNext = (SbsInNext + 1) % SBS_IN_HDRS;
+    }
+}
+
+//
+// Next captured frame at the transfer's frame rate (box-filtered from
+// 44.1 kHz), SbsLock held. Holds the last value on underrun.
+//
+
+static VOID
+SbsInGet(
+    LONG *pl,
+    LONG *pr
+    )
+{
+    ULONG n, c = 0, avail;
+    LONG sl = 0, sr = 0;
+    SHORT *f;
+
+    SbsInAcc += SBS_OUT_RATE;
+    n = SbsInAcc / (SbsRate ? SbsRate : 22050);
+    SbsInAcc -= n * (SbsRate ? SbsRate : 22050);
+    avail = SbsInW - SbsInR;
+    if (avail > SBS_OUT_RATE / 5 + n) {
+        SbsInR = SbsInW - SBS_OUT_RATE / 20;     // fell behind: keep ~50 ms
+    }
+    while (n-- != 0) {
+        if (SbsInR == SbsInW) {
+            StInUnder++;
+            break;
+        }
+        f = &SbsInRing[(SbsInR & (SBS_IN_RING - 1)) * 2];
+        sl += f[0];
+        sr += f[1];
+        c++;
+        SbsInR++;
+    }
+    if (c != 0) {
+        SbsInL = sl / (LONG)c;
+        SbsInRr = sr / (LONG)c;
+        StInFrames++;
+    }
+    *pl = SbsInL;
+    *pr = SbsInRr;
+}
+
+//
+// Write one recorded sample (signed 16 bit) in the transfer's format.
+//
+
+static BOOL
+SbsStoreIn(
+    SBS_DMA *d,
+    LONG v
+    )
+{
+    WORD w;
+
+    if (SbsFmt16) {
+        w = (WORD)(SbsFmtSigned ? v : v + 32768);
+        if (d->wide) {
+            return SbsDmaPut(d, w);
+        }
+        return SbsDmaPut(d, LOBYTE(w)) && SbsDmaPut(d, HIBYTE(w));
+    }
+    w = (WORD)(BYTE)(SbsFmtSigned ? (v >> 8) : (v >> 8) + 128);
+    return SbsDmaPut(d, w);
+}
+
+/*****************************************************************************
+*
 *    Engine tick
 *
 *****************************************************************************/
@@ -817,20 +1108,22 @@ SbsStatPrint(
         "SBS: st=%d auto=%d hs=%d rate=%lu blk=%lu dmabuf=%u starts=%lu "
         "blocks=%lu stale=%lu/%lu irq=%lu supp=%lu replay=%lu stuck=%lu acks=%lu "
         "ackavg=%luus ackmax=%luus dlv=%lu/%luus hnd=%lu/%luus noinj=%lu i0pre=%lu i0in=%lu "
-        "tickmax=%luus underrun=%lu stall=%lu unkcmd=%lu\n",
+        "tickmax=%luus underrun=%lu stall=%lu unkcmd=%lu in=%d/%lu/%lu irqline=%d\n",
         SbsState, SbsAuto, SbsHS, SbsRate, SbsBlockLen, (UINT)bcount + 1, StStarts,
         StBlocks, StStale, StHashed, StIrq, StIrqSupp, StReplay, StIrqStuck, StAcks,
         StAcks ? (ULONG)(StAckSumUs / StAcks) : 0, StAckMaxUs,
         StDlvN ? (ULONG)(StDlvSumUs / StDlvN) : 0, StDlvMaxUs,
         StDlvN ? (ULONG)(StHndSumUs / StDlvN) : 0, StHndMaxUs,
         StNoInj, StI0Pre, StI0In, StTickMaxUs,
-        StUnderruns, StStall, StUnknown);
+        StUnderruns, StStall, StUnknown, SbsIn != NULL, StInFrames, StInUnder,
+        SbsIrqLine());
     OutputDebugStringA(buf);
     StBlocks = StStale = StHashed = StIrq = StIrqSupp = StIrqStuck = StAcks = 0;
     StAckMaxUs = StTickMaxUs = StUnderruns = StStall = StUnknown = StStarts = StReplay = 0;
     StAckSumUs = 0;
     StDlvMaxUs = StHndMaxUs = StDlvN = StNoInj = StI0Pre = StI0In = 0;
     StDlvSumUs = StHndSumUs = 0;
+    StInFrames = StInUnder = 0;
 }
 
 //
@@ -862,10 +1155,6 @@ SbsFetch(
             return FALSE;
         }
         w = (WORD)((w & 0xFF) | (w2 << 8));
-    }
-    if (SbsXferIn) {
-        *ps = 0;                        // input: nothing to play
-        return TRUE;
     }
     if (SbsFmt16) {
         *ps = SbsFmtSigned ? (LONG)(SHORT)w : (LONG)w - 32768;
@@ -901,6 +1190,7 @@ SbsTick(
 
     now = SbsNow();
     SbsReplayIrq(now);
+    SbsInService(now);
 
     EnterCriticalSection(&SbsLock);
 
@@ -953,25 +1243,45 @@ SbsTick(
                     SbsHashMin = 0xFF;
                     SbsHashMax = 0;
                 }
-                if (!SbsFetch(&dma, &l)) {
+                if (SbsXferIn && !SbsSilence) {
                     //
-                    // DMA channel masked or exhausted: the DSP stalls,
-                    // just like the real thing.
+                    // Recording: write the captured frame, play nothing.
                     //
-                    SbsFrac = 0;
-                    StStall++;
-                    break;
-                }
-                r = l;
-                ended = --SbsBlockLeft == 0;
-                if (SbsFmtStereo && !ended) {
-                    //
-                    // Block lengths count the samples of both channels.
-                    //
-                    if (SbsFetch(&dma, &r)) {
+                    SbsInGet(&l, &r);
+                    if (!SbsFmtStereo) {
+                        l = (l + r) / 2;
+                    }
+                    if (!SbsStoreIn(&dma, l)) {
+                        SbsFrac = 0;
+                        StStall++;
+                        break;
+                    }
+                    ended = --SbsBlockLeft == 0;
+                    if (SbsFmtStereo && !ended && SbsStoreIn(&dma, r)) {
                         ended = --SbsBlockLeft == 0;
-                    } else {
-                        r = l;
+                    }
+                    l = r = 0;
+                } else {
+                    if (!SbsFetch(&dma, &l)) {
+                        //
+                        // DMA channel masked or exhausted: the DSP stalls,
+                        // just like the real thing.
+                        //
+                        SbsFrac = 0;
+                        StStall++;
+                        break;
+                    }
+                    r = l;
+                    ended = --SbsBlockLeft == 0;
+                    if (SbsFmtStereo && !ended) {
+                        //
+                        // Block lengths count the samples of both channels.
+                        //
+                        if (SbsFetch(&dma, &r)) {
+                            ended = --SbsBlockLeft == 0;
+                        } else {
+                            r = l;
+                        }
                     }
                 }
                 SbsPrev = SbsCur;
@@ -979,7 +1289,7 @@ SbsTick(
                 SbsPrevR = SbsCurR;
                 SbsCurR = r;
                 if (ended) {
-                    if (!SbsSilence) {
+                    if (!SbsSilence && !SbsXferIn) {
                         SbsStatBlockEnd();
                     }
                     raise = TRUE;
@@ -1122,13 +1432,41 @@ SbStreamEnabled(
 
     QueryPerformanceFrequency(&SbsQpf);
     SbsStartQpc = SbsActiveQpc = SbsNow();
-    InitializeCriticalSection(&SbsLock);
-    InitializeCriticalSection(&SbsIrqLock);
+    if (!SbsCsInit) {
+        InitializeCriticalSection(&SbsLock);
+        InitializeCriticalSection(&SbsIrqLock);
+        SbsCsInit = TRUE;
+    }
+
+    //
+    // Fresh state: the engine is restarted for every DOS program (see
+    // SbStreamRearm).
+    //
+
+    SbsState = SBS_IDLE;
+    SbsPaused = SbsSilence = SbsExitAuto = FALSE;
+    SbsPrev = SbsCur = SbsPrevR = SbsCurR = 0;
+    SbsIrqPending = FALSE;
+    SbsIrqBacklog = 0;
+    SbsEoiNoted = TRUE;
+    SbsEoiQpc = 0;
+    SbsArgN = SbsArgNeed = 0;
+    SbsOutHead = SbsOutTail = 0;
 
     hWinmm = GetModuleHandleA("winmm.dll");
     if (hWinmm != NULL) {
         SbsTimeBeginPeriod = (TIMEPERIODPROC)GetProcAddress(hWinmm, "timeBeginPeriod");
         SbsTimeEndPeriod = (TIMEPERIODPROC)GetProcAddress(hWinmm, "timeEndPeriod");
+        WiOpen = (WIOPENPROC)GetProcAddress(hWinmm, "waveInOpen");
+        WiPrepare = (WIHDRPROC)GetProcAddress(hWinmm, "waveInPrepareHeader");
+        WiUnprepare = (WIHDRPROC)GetProcAddress(hWinmm, "waveInUnprepareHeader");
+        WiAdd = (WIHDRPROC)GetProcAddress(hWinmm, "waveInAddBuffer");
+        WiStart = (WIDEVPROC)GetProcAddress(hWinmm, "waveInStart");
+        WiReset = (WIDEVPROC)GetProcAddress(hWinmm, "waveInReset");
+        WiClose = (WIDEVPROC)GetProcAddress(hWinmm, "waveInClose");
+        if (!WiPrepare || !WiUnprepare || !WiAdd || !WiStart || !WiReset || !WiClose) {
+            WiOpen = NULL;
+        }
     }
 
     if (!SbsOpenWave()) {
@@ -1152,7 +1490,8 @@ SbStreamEnabled(
     ResumeThread(SbsThread);
 
     // The legacy engine's AutoInitEoiHook is never registered in this mode.
-    RegisterEOIHook(SbInterrupt, SbsEoiHook);
+    SbsHookLine = SbsIrqLine();
+    RegisterEOIHook(SbsHookLine, SbsEoiHook);
 
     SbsOn = TRUE;
     return TRUE;
@@ -1166,6 +1505,64 @@ SbStreamActive(
     return SbsOn;
 }
 
+//
+// Start a DMA transfer, CPU thread. SbsLock is taken here.
+//
+
+static VOID
+SbsBegin(
+    BOOL fmt16,
+    BOOL sgn,
+    BOOL stereo,
+    BOOL input,
+    BOOL dsp4,
+    USHORT dma,
+    BYTE kind,
+    BOOL autoInit,
+    BOOL highSpeed,
+    ULONG len
+    )
+{
+    int line = SbsIrqLine();
+
+    //
+    // BLASTER Ix may have changed since the EOI hook was registered.
+    //
+
+    if (line != SbsHookLine) {
+        if (SbsHookLine >= 0) {
+            RemoveEOIHook(SbsHookLine, SbsEoiHook);
+        }
+        SbsHookLine = RegisterEOIHook(line, SbsEoiHook) ? line : -1;
+    }
+
+    EnterCriticalSection(&SbsLock);
+    if (SbsState != SBS_RUN) {
+        SbsFrac = 0;
+        SbsInAcc = 0;
+    }
+    SbsAuto = autoInit;
+    SbsHS = highSpeed;
+    SbsSilence = FALSE;
+    SbsExitAuto = FALSE;
+    SbsPaused = FALSE;
+    SbsFmt16 = fmt16;
+    SbsFmtSigned = sgn;
+    SbsFmtStereo = stereo;
+    SbsXferIn = input;
+    SbsRateDsp4 = dsp4;
+    SbsXferDma = dma;
+    SbsXferKind = kind;
+    SbsBlockLen = len + 1;
+    SbsBlockLeft = SbsBlockLen;
+    SbsRate = SbsXferRate();
+    SbsState = SBS_RUN;
+    SbsActiveQpc = SbsNow();
+    StStarts++;
+    LeaveCriticalSection(&SbsLock);
+    SetEvent(SbsWake);
+}
+
 VOID
 SbStreamStart(
     BOOL autoInit,
@@ -1175,30 +1572,8 @@ SbStreamStart(
     if (!SbsOn) {
         return;
     }
-    EnterCriticalSection(&SbsLock);
-    if (SbsState != SBS_RUN) {
-        SbsFrac = 0;
-    }
-    SbsAuto = autoInit;
-    SbsHS = highSpeed;
-    SbsSilence = FALSE;
-    SbsExitAuto = FALSE;
-    SbsPaused = FALSE;
-    SbsFmt16 = FALSE;
-    SbsFmtSigned = FALSE;
-    SbsFmtStereo = SbsProStereo && SbCardType >= 6;
-    SbsXferIn = FALSE;
-    SbsRateDsp4 = FALSE;
-    SbsXferDma = SbDmaChannel;
-    SbsXferKind = SBS_IRQ8;
-    SbsBlockLen = SBBlockSize + 1;
-    SbsBlockLeft = SbsBlockLen;
-    SbsRate = SbsXferRate();
-    SbsState = SBS_RUN;
-    SbsActiveQpc = SbsNow();
-    StStarts++;
-    LeaveCriticalSection(&SbsLock);
-    SetEvent(SbsWake);
+    SbsBegin(FALSE, FALSE, SbsProStereo && SbCardType >= 6, FALSE, FALSE,
+             SbDmaChannel, SBS_IRQ8, autoInit, highSpeed, SBBlockSize);
 }
 
 VOID
@@ -1276,7 +1651,9 @@ SbStreamReset(
     SbsExitAuto = FALSE;
     SbsPaused = FALSE;
     SbsRate41 = 22050;
+    SbsInStereo = FALSE;
     LeaveCriticalSection(&SbsLock);
+    SbsInFailed = FALSE;            // retry the recording device
     SbsArgN = SbsArgNeed = 0;
     SbsOutHead = SbsOutTail = 0;
     EnterCriticalSection(&SbsIrqLock);
@@ -1447,16 +1824,18 @@ SbStreamNoteInject(
     )
 {
     ULONG base;
+    int line;
 
     if (!SbsOn || !SbsStats || !SbsIrqPending) {
         return;
     }
-    base = VirtualIca[ICA_MASTER].ica_base & 0xF8;
-    if (vector == base + SbInterrupt) {
+    line = SbsIrqLine();
+    base = VirtualIca[line >= 8 ? ICA_SLAVE : ICA_MASTER].ica_base & 0xF8;
+    if (vector == base + (line & 7)) {
         if (SbsInjQpc == 0) {
             SbsInjQpc = SbsNow();
         }
-    } else if (vector == base) {
+    } else if (vector == (VirtualIca[ICA_MASTER].ica_base & 0xF8U)) {
         if (SbsInjQpc == 0) {
             StI0Pre++;              // IRQ0 taken while SB IRQ waits
         } else {
@@ -1533,35 +1912,31 @@ SbsStart4(
     ULONG len
     )
 {
-    EnterCriticalSection(&SbsLock);
-    if (SbsState != SBS_RUN) {
-        SbsFrac = 0;
+    BOOL fmt16 = (cmd & 0xF0) == 0xB0;
+
+    SbsBegin(fmt16, (mode & 0x10) != 0, (mode & 0x20) != 0, (cmd & 0x08) != 0, TRUE,
+             fmt16 ? (SbHdmaChannel < 8 ? SbHdmaChannel : SbDmaChannel) : SbDmaChannel,
+             fmt16 ? SBS_IRQ16 : SBS_IRQ8, (cmd & 0x04) != 0, FALSE, len);
+}
+
+//
+// Classic 8-bit input: 24h single (length follows), 2Ch auto, 98h/99h
+// high-speed auto/single (length from 48h). Stereo after A8h (SB Pro and
+// later).
+//
+
+static VOID
+SbsStartIn(
+    BOOL autoInit,
+    BOOL highSpeed,
+    ULONG len
+    )
+{
+    if (highSpeed) {
+        bHighSpeedMode = TRUE;
     }
-    SbsAuto = (cmd & 0x04) != 0;
-    SbsHS = FALSE;
-    SbsSilence = FALSE;
-    SbsExitAuto = FALSE;
-    SbsPaused = FALSE;
-    SbsFmt16 = (cmd & 0xF0) == 0xB0;
-    SbsFmtSigned = (mode & 0x10) != 0;
-    SbsFmtStereo = (mode & 0x20) != 0;
-    SbsXferIn = (cmd & 0x08) != 0;
-    SbsRateDsp4 = TRUE;
-    if (SbsFmt16) {
-        SbsXferDma = SbHdmaChannel < 8 ? SbHdmaChannel : SbDmaChannel;
-        SbsXferKind = SBS_IRQ16;
-    } else {
-        SbsXferDma = SbDmaChannel;
-        SbsXferKind = SBS_IRQ8;
-    }
-    SbsBlockLen = len + 1;
-    SbsBlockLeft = SbsBlockLen;
-    SbsRate = SbsXferRate();
-    SbsState = SBS_RUN;
-    SbsActiveQpc = SbsNow();
-    StStarts++;
-    LeaveCriticalSection(&SbsLock);
-    SetEvent(SbsWake);
+    SbsBegin(FALSE, FALSE, SbsInStereo && SbCardType >= 6, TRUE, FALSE,
+             SbDmaChannel, SBS_IRQ8, autoInit, highSpeed, len);
 }
 
 static VOID
@@ -1588,6 +1963,10 @@ SbsExec4(
         LeaveCriticalSection(&SbsLock);
         break;
 
+    case 0x24:                          // 8-bit single-cycle input
+        SbsStartIn(FALSE, FALSE, (ULONG)SbsArg[0] | ((ULONG)SbsArg[1] << 8));
+        break;
+
     default:                            // Bxh / Cxh
         SbsStart4(SbsCmd, SbsArg[0], (ULONG)SbsArg[1] | ((ULONG)SbsArg[2] << 8));
         break;
@@ -1606,7 +1985,7 @@ SbStreamDspWrite(
 {
     ULONG i;
 
-    if (!SbsOn || SbCardType < 6) {
+    if (!SbsOn) {
         return FALSE;
     }
     if (SbsArgNeed != 0) {
@@ -1619,6 +1998,33 @@ SbStreamDspWrite(
     }
     if (!command) {
         return FALSE;                   // parameter of a classic command
+    }
+
+    //
+    // Recording, all card types
+    //
+
+    switch (data) {
+    case 0x24:
+        SbsCmd = data;
+        SbsArgNeed = 2;
+        return TRUE;
+
+    case 0x2C:
+        SbsStartIn(TRUE, FALSE, SBBlockSize);
+        return TRUE;
+
+    case 0x98:
+        SbsStartIn(TRUE, TRUE, SBBlockSize);
+        return TRUE;
+
+    case 0x99:
+        SbsStartIn(FALSE, TRUE, SBBlockSize);
+        return TRUE;
+    }
+
+    if (SbCardType < 6) {
+        return FALSE;
     }
     if ((data & 0xF0) == 0xB0 || (data & 0xF0) == 0xC0) {
         SbsCmd = data;
@@ -1669,6 +2075,11 @@ SbStreamDspWrite(
     case 0xF8:                          // undocumented, returns 0
         SbsQueueOut(0);
         return TRUE;
+
+    case 0xA0:                          // SB Pro mono input
+    case 0xA8:                          // SB Pro stereo input
+        SbsInStereo = data == 0xA8;
+        return TRUE;
     }
     return FALSE;
 }
@@ -1710,14 +2121,38 @@ SbStreamTerminate(
         return;
     }
     SbsOn = FALSE;
-    RemoveEOIHook(SbInterrupt, SbsEoiHook);
+    if (SbsHookLine >= 0) {
+        RemoveEOIHook(SbsHookLine, SbsEoiHook);
+        SbsHookLine = -1;
+    }
     SbsExit = TRUE;
     SetEvent(SbsWake);
     if (WaitForSingleObject(SbsThread, 500) == WAIT_OBJECT_0) {
         SbsCloseWave();
+        SbsInClose();
+    } else {
+        SbsStuck = TRUE;        // never restart on top of a live thread
     }
     CloseHandle(SbsThread);
     CloseHandle(SbsWake);
     SbsThread = NULL;
     SbsWake = NULL;
+}
+
+//
+// The multimedia devices are closed whenever a DOS program ends and the
+// VDM blocks (SbCloseDevices -> CleanUpWave -> SbStreamTerminate) and
+// reopened by the next port access (InitDevices, nt_sb.c), which calls
+// this: the next DSP reset starts the engine again. Without it every
+// program after the first one in a VDM fell back to the legacy engine
+// (DSP 2.01, no SB16, no recording).
+//
+VOID
+SbStreamRearm(
+    VOID
+    )
+{
+    if (!SbsOn && !SbsStuck) {
+        SbsInitDone = FALSE;
+    }
 }
