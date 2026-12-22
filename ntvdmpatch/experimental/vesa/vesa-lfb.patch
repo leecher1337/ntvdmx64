@@ -356,13 +356,37 @@
 >         VesaLfbTrace("reserve FAILED", 0, VesaLfbSize);
 >         VesaLfbBase = 0;
 >     }
+--- NT4\private\mvdm\softpc.new\host\src\nt_fulsc.c
++++ nt\private\mvdm\softpc.new\host\src\nt_fulsc.c
+2335a2336,2337
+>     extern void nt_invalidate_dibits_drain(void);
+> 
+2336a2339,2344
+> 
+>     /*
+>      * Both callers close the graphics screen buffer next: wait for the
+>      * invalidate thread's call in flight and drop what it has queued.
+>      */
+>     nt_invalidate_dibits_drain();
 --- NT4\private\mvdm\softpc.new\host\src\nt_graph.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_graph.c
-50a51,53
+1a2
+> #include <string.h>
+50a52,54
 > #ifdef V7VGA
 > #include "vesa.h"
 > #endif /* V7VGA */
-1024a1028,1069
+452a457,460
+> void nt_invalidate_dibits_drain(void);
+> static void nt_vlt_reset(void);
+> static void set_the_vlt_tick(void);
+> BOOL nt_palette_apply_async(HANDLE buf, HPALETTE pal);
+668a677,678
+>                 /* no queued palette/invalidate may touch it from here on */
+>                 nt_invalidate_dibits_drain();
+698a709
+>                 nt_vlt_reset();
+1024a1036,1232
 > /*
 >  * Is a VBE 2.0 linear-frame-buffer mode on the screen right now?
 >  *
@@ -377,6 +401,161 @@
 > #else
 >     return 0;
 > #endif /* V7VGA */
+> }
+> 
+> /*
+>  * Asynchronous InvalidateConsoleDIBits.
+>  *
+>  * The call is an LPC round trip into conhost that only returns once conhost
+>  * has processed the repaint: ~0.7-1.2 ms per call (Duke3D, VBE 800x600, WHP),
+>  * against ~75 us for copying the frame into the DIB itself.  On the
+>  * hypervisor back ends the CPU thread paints from VM exits, so the guest
+>  * stood still for that whole round trip ~50 times a second.
+>  *
+>  * The CPU thread therefore only records the rectangle; a worker thread makes
+>  * the call.  Rectangles queued while a call is in flight are merged into one
+>  * covering rectangle, so the worker never falls behind.  The DIB contents are
+>  * still protected by the console's own buffer mutex, exactly as before.
+>  *
+>  * nt_invalidate_dibits_drain() must run before the screen buffer handle is
+>  * closed: it waits for a call in flight and drops whatever is queued, so the
+>  * worker never uses a closed (or reused) handle.
+>  *
+>  * NTVDM_ASYNC_INVALIDATE=0 makes every call synchronous again.
+>  */
+> static CRITICAL_SECTION inv_state_cs;   /* pending rectangle + handle */
+> static CRITICAL_SECTION inv_call_cs;    /* held across the conhost call */
+> static HANDLE     inv_event   = NULL;
+> static HANDLE     inv_handle  = NULL;
+> static SMALL_RECT inv_rect;
+> static BOOL       inv_pending = FALSE;
+> static HANDLE     inv_pal_buf = NULL;   /* pending palette apply, if any */
+> static HPALETTE   inv_pal     = NULL;
+> static int        inv_mode    = -1;     /* -1 unknown, 0 sync, 1 async */
+> 
+> static DWORD WINAPI nt_invalidate_thread(LPVOID unused)
+> {
+>     HANDLE     h, pb;
+>     HPALETTE   pal;
+>     SMALL_RECT r;
+>     BOOL       go;
+> 
+>     UNREFERENCED_PARAMETER(unused);
+>     for (;;)
+>     {
+>         WaitForSingleObject(inv_event, INFINITE);
+> 
+>         EnterCriticalSection(&inv_call_cs);
+>         EnterCriticalSection(&inv_state_cs);
+>         go  = inv_pending;
+>         h   = inv_handle;
+>         r   = inv_rect;
+>         pb  = inv_pal_buf;
+>         pal = inv_pal;
+>         inv_pending = FALSE;
+>         inv_pal_buf = NULL;
+>         LeaveCriticalSection(&inv_state_cs);
+> 
+>         /* palette first: the queued frame is meant to be seen with it */
+>         if (pb && pal)
+>         {
+>             SetConsoleActiveScreenBuffer(pb);
+>             SetConsolePalette(pb, pal, SYSPAL_STATIC);
+>         }
+>         if (go && h)
+>             InvalidateConsoleDIBits(h, &r);
+>         LeaveCriticalSection(&inv_call_cs);
+>     }
+>     return 0;
+> }
+> 
+> static BOOL nt_invalidate_init(void)
+> {
+>     char   env[8];
+>     HANDLE thread;
+>     DWORD  tid;
+> 
+>     inv_mode = 0;
+>     if (GetEnvironmentVariableA("NTVDM_ASYNC_INVALIDATE", env, sizeof(env))
+>         && env[0] == '0')
+>         return FALSE;
+> 
+>     InitializeCriticalSection(&inv_state_cs);
+>     InitializeCriticalSection(&inv_call_cs);
+>     inv_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+>     if (inv_event == NULL)
+>         return FALSE;
+>     thread = CreateThread(NULL, 0, nt_invalidate_thread, NULL, 0, &tid);
+>     if (thread == NULL)
+>         return FALSE;
+>     CloseHandle(thread);
+>     inv_mode = 1;
+>     return TRUE;
+> }
+> 
+> void nt_invalidate_dibits_async(HANDLE h, SMALL_RECT *rect)
+> {
+>     if (inv_mode < 0)
+>         nt_invalidate_init();
+>     if (inv_mode == 0)
+>     {
+>         if (!InvalidateConsoleDIBits(h, rect))
+>             assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
+>                      GetLastError() );
+>         return;
+>     }
+> 
+>     EnterCriticalSection(&inv_state_cs);
+>     if (inv_pending && inv_handle == h)
+>     {
+>         if (rect->Left   < inv_rect.Left)   inv_rect.Left   = rect->Left;
+>         if (rect->Top    < inv_rect.Top)    inv_rect.Top    = rect->Top;
+>         if (rect->Right  > inv_rect.Right)  inv_rect.Right  = rect->Right;
+>         if (rect->Bottom > inv_rect.Bottom) inv_rect.Bottom = rect->Bottom;
+>     }
+>     else
+>     {
+>         inv_handle  = h;
+>         inv_rect    = *rect;
+>         inv_pending = TRUE;
+>     }
+>     LeaveCriticalSection(&inv_state_cs);
+>     SetEvent(inv_event);
+> }
+> 
+> void nt_invalidate_dibits_drain(void)
+> {
+>     if (inv_mode != 1)
+>         return;
+>     EnterCriticalSection(&inv_call_cs);
+>     EnterCriticalSection(&inv_state_cs);
+>     inv_pending = FALSE;
+>     inv_handle  = NULL;
+>     inv_pal_buf = NULL;
+>     LeaveCriticalSection(&inv_state_cs);
+>     LeaveCriticalSection(&inv_call_cs);
+> }
+> 
+> /*
+>  * Queue set_the_vlt()'s SetConsoleActiveScreenBuffer() + SetConsolePalette()
+>  * for the invalidate thread: together 4-8 ms per call (Duke3D palette fades,
+>  * up to ~15 a second), all of it lost guest time when made from the CPU
+>  * thread.  Only the latest palette matters, so a queued one is replaced.
+>  * FALSE: asynchronous mode is off, the caller makes the calls itself.
+>  */
+> BOOL nt_palette_apply_async(HANDLE buf, HPALETTE pal)
+> {
+>     if (inv_mode < 0)
+>         nt_invalidate_init();
+>     if (inv_mode != 1)
+>         return FALSE;
+> 
+>     EnterCriticalSection(&inv_state_cs);
+>     inv_pal_buf = buf;
+>     inv_pal     = pal;
+>     LeaveCriticalSection(&inv_state_cs);
+>     SetEvent(inv_event);
+>     return TRUE;
 > }
 > 
 > /*
@@ -405,7 +584,11 @@
 >     return 1;
 > }
 > 
-1675c1720,1730
+1084c1292
+<                     set_the_vlt();
+---
+>                     set_the_vlt_tick();
+1675c1883,1893
 <                 if (get_seq_chain4_mode() && get_chain4_mode())
 ---
 >                 /*
@@ -419,6 +602,82 @@
 >                  */
 >                 if (vesa_painting_enabled ||
 >                     (get_seq_chain4_mode() && get_chain4_mode()))
+2091a2310,2355
+> /*
+>  * Palette apply cache.
+>  *
+>  * set_the_vlt() ends in SetConsoleActiveScreenBuffer() + SetConsolePalette(),
+>  * two synchronous round trips into conhost, and the paint tick calls it
+>  * whenever the guest touched the DAC -- games rewrite the DAC with the same
+>  * values all the time.  When the tick (and nothing else) asks for it and the
+>  * Win32 palette it builds is identical to the one last applied to the same
+>  * screen buffer and palette, nothing would change, so skip the calls.  Every
+>  * other caller, update_vlt (host-side reasons), and a new or closed screen
+>  * buffer still take the full path.
+>  */
+> static BOOL         vlt_may_skip = FALSE;   /* set only around the tick call */
+> static BOOL         vlt_ok       = FALSE;
+> static HANDLE       vlt_buf      = NULL;
+> static HPALETTE     vlt_pal      = NULL;
+> static PALETTEENTRY vlt_last[VGA_DAC_SIZE];
+> 
+> static void nt_vlt_reset(void)
+> {
+>     vlt_ok = FALSE;
+> }
+> 
+> static BOOL nt_vlt_unchanged(PALETTEENTRY *pal)
+> {
+>     return vlt_may_skip && vlt_ok
+>         && vlt_buf == sc.ScreenBufHandle && vlt_pal == sc.ColPalette
+>         && memcmp(vlt_last, pal, sizeof(vlt_last)) == 0;
+> }
+> 
+> static void nt_vlt_remember(PALETTEENTRY *pal)
+> {
+>     memcpy(vlt_last, pal, sizeof(vlt_last));
+>     vlt_buf = sc.ScreenBufHandle;
+>     vlt_pal = sc.ColPalette;
+>     vlt_ok  = TRUE;
+> }
+> 
+> /* The paint tick's call: may skip an unchanged palette. */
+> static void set_the_vlt_tick(void)
+> {
+>     vlt_may_skip = !update_vlt;
+>     set_the_vlt();
+>     vlt_may_skip = FALSE;
+> }
+> 
+2133a2398
+>     BOOL vlt_same = FALSE;
+2157c2422,2427
+<             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
+---
+>             vlt_same = nt_vlt_unchanged(vga_color);
+>             if (!vlt_same)
+>             {
+>                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
+>                 nt_vlt_remember(vga_color);
+>             }
+2215c2485,2490
+<             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
+---
+>             vlt_same = nt_vlt_unchanged(vga_color);
+>             if (!vlt_same)
+>             {
+>                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
+>                 nt_vlt_remember(vga_color);
+>             }
+2284c2559,2562
+<     if (sc.ScreenBufHandle)             // only sensible in gfx context
+---
+>     if (sc.ScreenBufHandle && !vlt_same && vlt_may_skip
+>         && nt_palette_apply_async(sc.ScreenBufHandle, sc.ColPalette))
+>         ;                               // the paint tick's: queued
+>     else if (sc.ScreenBufHandle && !vlt_same) // only sensible in gfx context
+2709a2988
+>         nt_vlt_reset();
 --- NT4\private\mvdm\softpc.new\host\src\nt_msscs.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_msscs.c
 33a34,36
@@ -447,12 +706,15 @@
 > #endif /* V7VGA */
 --- NT4\private\mvdm\softpc.new\host\src\nt_vga.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_vga.c
-35a36,39
+19a20,21
+> #include <string.h>
+> extern void nt_invalidate_dibits_async(HANDLE h, SMALL_RECT *rect);
+35a38,41
 > #ifdef V7VGA
 > #include "vesa.h"
 > #endif /* V7VGA */
 > 
-1320a1325,1350
+1320a1327,1352
 > /*
 >  * Source of the displayed bytes for the V7 256-colour paint routines.
 >  *
@@ -479,37 +741,60 @@
 >     return &EGA_plane0123[offset];
 > }
 > 
-1330a1361
+1330a1363
 >     int source_bpl;
-1364c1395,1397
+1364c1397,1399
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 > 
 >     ref_data_ptr = v7vga_source(offset, &source_bpl);
 > 
-1381c1414
+1377,1378c1412
+<         for(i = 0; i < width; i++)
+<             *dest_ptr++ = *data_ptr++;
+---
+>         memcpy(dest_ptr, data_ptr, width);
+1381c1415
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
-1416a1450
+1393a1428
+>     /* conhost repaint costs ~1 ms per call; let the invalidate thread make it */
+1395,1398c1430
+<         if (!InvalidateConsoleDIBits(sc.ScreenBufHandle, &rect))
+<                 assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
+<                          GetLastError() );
+<         //DisplayErrorTerm(EHS_FUNC_FAILED,GetLastError(),__FILE__,__LINE__);
+---
+>         nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
+1416a1449
 >     int source_bpl;
-1451,1452c1485,1486
+1451,1452c1484,1485
 <     ref_data_ptr = (unsigned char *) &EGA_plane0123[offset] +
 <                    (height - 1) * get_offset_per_line();
 ---
 >     ref_data_ptr = v7vga_source(offset, &source_bpl) +
 >                    (height - 1) * source_bpl;
-1502c1536
+1502c1535
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
-1546a1581
+1525a1559
+>     /* conhost repaint costs ~1 ms per call; let the invalidate thread make it */
+1527,1530c1561
+<         if (!InvalidateConsoleDIBits(sc.ScreenBufHandle, &rect))
+<                 assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
+<                          GetLastError() );
+<         //DisplayErrorTerm(EHS_FUNC_FAILED,GetLastError(),__FILE__,__LINE__);
+---
+>         nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
+1546a1578
 >     int source_bpl;
-1580c1615
+1580c1612
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 >     ref_data_ptr = v7vga_source(offset, &source_bpl);
-1601c1636
+1601c1633
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;

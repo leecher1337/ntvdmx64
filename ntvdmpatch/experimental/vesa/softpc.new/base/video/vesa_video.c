@@ -44,6 +44,8 @@
 #include "video.h"
 
 #include "vesa.h"
+#include <string.h>
+#include <stdlib.h>
 
 #ifndef offsetof
 #define offsetof(st, m) ((size_t)&(((st *)0)->m))
@@ -178,6 +180,8 @@ GLOBAL IU8 *vesa_framebuffer_ptr()
 	     ? (IU8 *)getPtrToPhysAddrByte(VesaLfbBase + vesa_display_start_offset)
 	     : (IU8 *)0;
 }
+
+LOCAL VOID vesa_shadow_begin();
 
 /*
  * get_mode_info()
@@ -413,10 +417,81 @@ vesa_repaint_screen()
  * reason: an unconditionally dirty page map already repaints everything
  * screen_refresh_required() could ask for.
  */
+/*
+ * This port's dirty source: a shadow copy of the displayed frame, compared
+ * page by page.  The guest writes the frame buffer without any trap, so the
+ * only way to learn what changed is to look; a 4K memcmp is cheap next to
+ * painting the page (Duke3D in VBE mode 103h, 800x600: ~1.5 ms per full
+ * repaint, ~63 a second, 9% of the CPU thread on WHP -- most of them showing
+ * a frame the game had not finished redrawing or had not touched at all).
+ * Painting only copies palette indices into the console's 8-bit DIB, so a
+ * palette change needs no repaint.  A full repaint is forced whenever the
+ * shadow is unprimed, the displayed range moves (mode set, page flip via
+ * the display start), screen_refresh_required() asks for one, and every
+ * VESA_FULL_REPAINT_PASSES passes (~1 s at the ~15 ms frame rate limit)
+ * as a safety net.
+ */
+#define VESA_FULL_REPAINT_PASSES	64
+
+LOCAL IU8     *vesa_shadow       = (IU8 *)0;
+LOCAL IU32     vesa_shadow_pages = 0;	/* allocated size, in pages */
+LOCAL IU32     vesa_shadow_first = 0;	/* first displayed page it holds */
+LOCAL IU32     vesa_shadow_count = 0;	/* displayed pages it holds */
+LOCAL boolean  vesa_shadow_full  = TRUE;	/* repaint everything this pass */
+LOCAL IU32     vesa_shadow_pass  = 0;
+
+/* Called once per vesa_update() pass, before the page walk. */
+LOCAL VOID
+vesa_shadow_begin(first_page, last_page)
+IU32 first_page;
+IU32 last_page;
+{
+	IU32  count = last_page - first_page + 1;
+
+	if (count > vesa_shadow_pages)
+	{
+		IU8 *p = (IU8 *)realloc(vesa_shadow, (size_t)count << 12);
+
+		if (p == (IU8 *)0)
+		{
+			free(vesa_shadow);
+			vesa_shadow       = (IU8 *)0;
+			vesa_shadow_pages = 0;
+		}
+		else
+		{
+			vesa_shadow       = p;
+			vesa_shadow_pages = count;
+		}
+	}
+
+	vesa_shadow_full = vesa_shadow == (IU8 *)0
+	                || first_page != vesa_shadow_first
+	                || count != vesa_shadow_count
+	                || getVideodirty_total() >= 1000000L
+	                || ++vesa_shadow_pass >= VESA_FULL_REPAINT_PASSES;
+	if (vesa_shadow_full)
+		vesa_shadow_pass = 0;
+	vesa_shadow_first = first_page;
+	vesa_shadow_count = count;
+}
+
 LOCAL boolean
 vesa_page_dirty(page)
 IU32 page;
 {
+	IU8 *src, *shadow;
+
+	if (vesa_shadow == (IU8 *)0)
+		return TRUE;
+
+	src    = (IU8 *)getPtrToPhysAddrByte(page << 12);
+	shadow = vesa_shadow + ((page - vesa_shadow_first) << 12);
+
+	if (!vesa_shadow_full && memcmp(shadow, src, 0x1000) == 0)
+		return FALSE;
+
+	memcpy(shadow, src, 0x1000);
 	return TRUE;
 }
 
@@ -511,6 +586,8 @@ vesa_update()
 	last_page  = (VesaLfbBase + vesa_display_start_offset
 	              + (IU32)vesa_size_of_scanline * (IU32)vesa_pixel_height
 	              - 1) >> 12;
+
+	vesa_shadow_begin(first_page, last_page);
 
 	host_start_update();
 
