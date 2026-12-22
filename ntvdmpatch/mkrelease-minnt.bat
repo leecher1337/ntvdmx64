@@ -47,7 +47,7 @@ for %%L in (!LANG!) do (
   echo.
   md releases\%%L
   xcopy /Y /S release\*.* releases\%%L\
-  if exist ..\readme.md xcopy /Y ..\readme.md releases\%%L\readme.txt
+  if exist ..\readme.md copy /Y ..\readme.md releases\%%L\readme.txt
   if exist ..\readme.txt xcopy /Y ..\readme.txt releases\%%L\
   xcopy /Y minnt\release\*.* releases\%%L\
   if exist minnt\release\%%L\*.*  xcopy /Y minnt\release\%%L\*.* releases\%%L\
