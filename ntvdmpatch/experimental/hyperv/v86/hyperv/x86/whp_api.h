@@ -233,8 +233,20 @@ const char* whp_api_wrapper_status(void);
 #define WHvDeleteVirtualProcessor         g_whp.pWHvDeleteVirtualProcessor
 #define WHvRunVirtualProcessor            g_whp.pWHvRunVirtualProcessor
 #define WHvCancelRunVirtualProcessor      g_whp.pWHvCancelRunVirtualProcessor
-#define WHvGetVirtualProcessorRegisters   g_whp.pWHvGetVirtualProcessorRegisters
-#define WHvSetVirtualProcessorRegisters   g_whp.pWHvSetVirtualProcessorRegisters
+/* Register access goes through a per-exit register cache (whp_api.c). */
+HRESULT WINAPI whp_get_regs(WHV_PARTITION_HANDLE Partition, UINT32 VpIndex,
+                            const WHV_REGISTER_NAME *RegisterNames,
+                            UINT32 RegisterCount, WHV_REGISTER_VALUE *RegisterValues);
+HRESULT WINAPI whp_set_regs(WHV_PARTITION_HANDLE Partition, UINT32 VpIndex,
+                            const WHV_REGISTER_NAME *RegisterNames,
+                            UINT32 RegisterCount, const WHV_REGISTER_VALUE *RegisterValues);
+void whp_regcache_invalidate(void);   /* call after every WHvRunVirtualProcessor */
+int  whp_regcache_enabled(void);
+/* TRUE while the caller's copies of the "slow" registers (LDTR, TR, GDTR,
+ * IDTR, CR2, DR0-DR3, DR6) are known to match the virtual processor. */
+extern int g_whp_slow_valid;
+#define WHvGetVirtualProcessorRegisters   whp_get_regs
+#define WHvSetVirtualProcessorRegisters   whp_set_regs
 #define WHvMapGpaRange                    g_whp.pWHvMapGpaRange
 #define WHvUnmapGpaRange                  g_whp.pWHvUnmapGpaRange
 #define WHvTranslateGva                   g_whp.pWHvTranslateGva

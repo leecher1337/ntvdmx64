@@ -798,6 +798,105 @@ static void pull_all(void)
     }
 }
 
+/* Register cache (whp_api.c): an exit reads only the registers WHP hands
+ * over cheaply.  LDTR, TR, GDTR, IDTR, CR2 and DR0-DR3/DR6 cost ~7 us per
+ * read through the 32-bit WHP wrapper and are rarely needed, so they are
+ * fetched on first use (hyperv_fetch_slow) -- every reader and writer of
+ * them in this file calls it first.  Until then whp_set_regs leaves them
+ * out of every write, so the guest's own values (DOSX LIDT) survive. */
+static const WHV_REGISTER_NAME k_FastNames[] = {
+    WHvX64RegisterRax, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRbx,
+    WHvX64RegisterRsp, WHvX64RegisterRbp, WHvX64RegisterRsi, WHvX64RegisterRdi,
+    WHvX64RegisterR8,  WHvX64RegisterR9,  WHvX64RegisterR10, WHvX64RegisterR11,
+    WHvX64RegisterR12, WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15,
+    WHvX64RegisterRip, WHvX64RegisterRflags,
+    WHvX64RegisterCs,  WHvX64RegisterSs,  WHvX64RegisterDs,  WHvX64RegisterEs,
+    WHvX64RegisterFs,  WHvX64RegisterGs,
+    WHvX64RegisterCr0, WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterEfer,
+    WHvX64RegisterDr7, WHvRegisterInterruptState
+};
+#define K_FAST_COUNT (sizeof(k_FastNames) / sizeof(k_FastNames[0]))
+
+static const WHV_REGISTER_NAME k_SlowNames[] = {
+    WHvX64RegisterLdtr, WHvX64RegisterTr, WHvX64RegisterGdtr, WHvX64RegisterIdtr,
+    WHvX64RegisterCr2,
+    WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2, WHvX64RegisterDr3,
+    WHvX64RegisterDr6
+};
+#define K_SLOW_COUNT (sizeof(k_SlowNames) / sizeof(k_SlowNames[0]))
+
+static void pull_fast(void)
+{
+    WHV_REGISTER_VALUE v[K_FAST_COUNT] = {0};
+    HRESULT hr;
+    int i = 0;
+
+    hr = WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex,
+                                         k_FastNames, (UINT32)K_FAST_COUNT, v);
+    if (FAILED(hr))
+        haxmvm_panic("WHvGetVirtualProcessorRegisters(FAST) failed (0x%08X)", hr);
+    state._rax = v[i++].Reg64;
+    state._rcx = v[i++].Reg64;
+    state._rdx = v[i++].Reg64;
+    state._rbx = v[i++].Reg64;
+    state._rsp = v[i++].Reg64;
+    state._rbp = v[i++].Reg64;
+    state._rsi = v[i++].Reg64;
+    state._rdi = v[i++].Reg64;
+    state._r8  = v[i++].Reg64;
+    state._r9  = v[i++].Reg64;
+    state._r10 = v[i++].Reg64;
+    state._r11 = v[i++].Reg64;
+    state._r12 = v[i++].Reg64;
+    state._r13 = v[i++].Reg64;
+    state._r14 = v[i++].Reg64;
+    state._r15 = v[i++].Reg64;
+    state._rip = v[i++].Reg64;
+    state._rflags = v[i++].Reg64;
+    whv_to_segment(&v[i++].Segment, &state._cs);
+    whv_to_segment(&v[i++].Segment, &state._ss);
+    whv_to_segment(&v[i++].Segment, &state._ds);
+    whv_to_segment(&v[i++].Segment, &state._es);
+    whv_to_segment(&v[i++].Segment, &state._fs);
+    whv_to_segment(&v[i++].Segment, &state._gs);
+    state._cr0  = v[i++].Reg64;
+    state._cr3  = v[i++].Reg64;
+    state._cr4  = v[i++].Reg64;
+    state._efer = (uint32)v[i++].Reg64;
+    state._dr7  = v[i++].Reg64;
+    {
+        WHV_X64_INTERRUPT_STATE_REGISTER is = v[i++].InterruptState;
+        state._interruptibility_state.raw            = 0;
+        state._interruptibility_state.movss_blocking = is.InterruptShadow ? 1 : 0;
+        state._interruptibility_state.nmi_blocking   = is.NmiMasked ? 1 : 0;
+    }
+}
+
+static void hyperv_fetch_slow(void)
+{
+    WHV_REGISTER_VALUE v[K_SLOW_COUNT] = {0};
+    HRESULT hr;
+    int i = 0;
+
+    if (g_whp_slow_valid)
+        return;
+    hr = WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex,
+                                         k_SlowNames, (UINT32)K_SLOW_COUNT, v);
+    if (FAILED(hr))
+        haxmvm_panic("WHvGetVirtualProcessorRegisters(SLOW) failed (0x%08X)", hr);
+    whv_to_segment(&v[i++].Segment, &state._ldt);
+    whv_to_segment(&v[i++].Segment, &state._tr);
+    whv_to_table(&v[i++].Table, &state._gdt);
+    whv_to_table(&v[i++].Table, &state._idt);
+    state._cr2 = v[i++].Reg64;
+    state._dr0 = v[i++].Reg64;
+    state._dr1 = v[i++].Reg64;
+    state._dr2 = v[i++].Reg64;
+    state._dr3 = v[i++].Reg64;
+    state._dr6 = v[i++].Reg64;
+    g_whp_slow_valid = 1;
+}
+
 /* ---------------- Public marshal API ---------------- */
 
 void hyperv_fetch(uint32_t groups)
@@ -805,7 +904,10 @@ void hyperv_fetch(uint32_t groups)
     /* Fast path: all-groups fetch goes through a single hypercall.
      * This is hot -- it's called every cpu_simulate iteration. */
     if ((groups & REG_GROUP_ALL) == REG_GROUP_ALL) {
-        pull_all();
+        if (whp_regcache_enabled())
+            pull_fast();
+        else
+            pull_all();
         return;
     }
     if (groups & REG_GROUP_GPRS)    pull_gprs();
@@ -1187,12 +1289,15 @@ static DWORD idt_handler_lin(uint32_t vec)
          * walks IDTR, not the IVT).  IDT entry layout:
          *   ent_lo : offset[15:0]  | selector
          *   ent_hi : reserved(8)   | type/attr(8) | offset[31:16] */
-        DWORD idt_base = (DWORD)state._idt.base;
+        DWORD idt_base;
         DWORD ent_lo, ent_hi, offset;
         WORD  sel;
         BYTE  present, gate_type;
         LIN_ADDR descr_addr;
         DESCR entry;
+
+        hyperv_fetch_slow();
+        idt_base = (DWORD)state._idt.base;
 
         if ((DWORD)vec * 8u + 7u > state._idt.limit) return 0;
 
@@ -1218,6 +1323,7 @@ static int hyperv_arm_idt_trap(uint32_t vec)
 {
     DWORD lin = idt_handler_lin(vec);
     if (!lin) return 0;
+    hyperv_fetch_slow();
 
     /* Save the guest's DR7 once per arming session so we can restore it
      * cleanly when YODA stops -- otherwise guest software that itself
@@ -1248,6 +1354,7 @@ static int hyperv_arm_idt_trap(uint32_t vec)
 
 static void hyperv_disarm_idt_trap(void)
 {
+    hyperv_fetch_slow();
     /* Restore ONLY DR0's enable/RW/LEN bits (mask 0x000F0003) -- the arm side
      * only ever touched those.  Do NOT wholesale-restore g_saved_dr7: that
      * wiped any data watchpoint (blwd, in DR1-DR3) armed after the snapshot,
@@ -1814,6 +1921,7 @@ rescan:
 
 static void hyperv_arm_step_bp(DWORD addr1, DWORD addr2)
 {
+    hyperv_fetch_slow();
     state._dr1 = addr1;
     /* DR2 needs SOME value even if we're only using DR1, since DR7's L2
      * stays at 0 in that case so DR2's contents are dont-care -- still,
@@ -2073,6 +2181,7 @@ static void hyperv_dump_sel_descr(const char *tag, WORD sel)
     LIN_ADDR descr_addr;
     char buf[160];
 
+    hyperv_fetch_slow();
     if ((sel & 0xFFFC) == 0) {
         sprintf(buf, "  %s sel=%04X (null)\n", tag, (unsigned)sel);
     } else if (selector_outside_table(sel, &descr_addr) == 1) {
@@ -2273,6 +2382,8 @@ cpu_init(
 {
     hypervvm_init();
 
+    hyperv_fetch_slow();   /* the seed below writes LDTR/TR/GDTR/IDTR too */
+
     /* Real-mode seed identical to the HAXM port. */
     state._cs.selector = 0;
     state._cs.base = 0;
@@ -2349,6 +2460,7 @@ cpu_terminate(
  */
 static void handle_unsupported_task_switch(const WHV_RUN_VP_EXIT_CONTEXT *exit)
 {
+    hyperv_fetch_slow();
     /* TODO: port HAXM core/vcpu.c::exit_taskswitch (commit 4094e4d) into
      * user space here.  Read the new TSS selector via state._tr/state._gdt,
      * follow the JMP/CALL/IRET/task-gate path, swap GPRs and segments per
@@ -4154,6 +4266,7 @@ cpu_simulate(
         InterlockedExchange(&g_in_whvrunvp,   1);
         hr = WHvRunVirtualProcessor(g_Partition, g_VpIndex,
                                     &exit, sizeof(exit));
+        whp_regcache_invalidate();
         InterlockedExchange(&g_in_whvrunvp,   0);
 #if WHP_DELAYED_IRQ_POLL
         host_DelayHwInterruptPoll();   /* release delayed IRQ lines that are due */
@@ -4640,6 +4753,7 @@ cpu_simulate(
                  * delivery -- without this the handler would run silent
                  * again). */
                 if (g_db_armed_vec >= 0) {
+                    hyperv_fetch_slow();
                     if (state._dr6 & 0x1u) {   /* B0 = our IDT-trap DR0 (not a DR3 data BP) */
                         OutputDebugStringA("YODA: DR0 fire -> handler entry\n");
                         g_in_irq_handler = 1;
@@ -4697,6 +4811,7 @@ cpu_simulate(
                  * Report it via YODA (prints the triggered watchpoint, clears
                  * DR6, drops to the prompt) instead of treating it as a
                  * single-step; then we're done with this exit. */
+                hyperv_fetch_slow();
                 if (!dr_idt_fired && (state._dr6 & 0xfu)
                     && yoda_data_break_pending((unsigned long)state._dr6)) {
                     data_debug_exception();
@@ -5203,16 +5318,16 @@ ULONG getEFLAGS(VOID) { return (state._eflags); }
 USHORT getFLAGS(VOID) { return (USHORT)state._eflags; }
 
 ULONG getCPL(VOID)         { return ((state._cr0 & MSW_PE) ? state._cs.dpl : 0); }
-ULONG getGDT_BASE(VOID)    { return ((ULONG)state._gdt.base); }
-ULONG getGDT_LIMIT(VOID)   { return (state._gdt.limit); }
-ULONG getIDT_BASE(VOID)    { return ((ULONG)state._idt.base); }
-ULONG getIDT_LIMIT(VOID)   { return (state._idt.limit); }
-ULONG getLDT_BASE(VOID)    { return ((ULONG)state._ldt.base); }
-ULONG getLDT_LIMIT(VOID)   { return (state._ldt.limit); }
-ULONG getLDT_SELECTOR(VOID){ return (state._ldt.selector); }
-ULONG getTR_BASE(VOID)     { return ((ULONG)state._tr.base); }
-ULONG getTR_LIMIT(VOID)    { return (state._tr.limit); }
-ULONG getTR_SELECTOR(VOID) { return (state._tr.selector); }
+ULONG getGDT_BASE(VOID)    { hyperv_fetch_slow(); return ((ULONG)state._gdt.base); }
+ULONG getGDT_LIMIT(VOID)   { hyperv_fetch_slow(); return (state._gdt.limit); }
+ULONG getIDT_BASE(VOID)    { hyperv_fetch_slow(); return ((ULONG)state._idt.base); }
+ULONG getIDT_LIMIT(VOID)   { hyperv_fetch_slow(); return (state._idt.limit); }
+ULONG getLDT_BASE(VOID)    { hyperv_fetch_slow(); return ((ULONG)state._ldt.base); }
+ULONG getLDT_LIMIT(VOID)   { hyperv_fetch_slow(); return (state._ldt.limit); }
+ULONG getLDT_SELECTOR(VOID){ hyperv_fetch_slow(); return (state._ldt.selector); }
+ULONG getTR_BASE(VOID)     { hyperv_fetch_slow(); return ((ULONG)state._tr.base); }
+ULONG getTR_LIMIT(VOID)    { hyperv_fetch_slow(); return (state._tr.limit); }
+ULONG getTR_SELECTOR(VOID) { hyperv_fetch_slow(); return (state._tr.selector); }
 
 ULONG getCS_BASE(VOID)  { return ((ULONG)state._cs.base); }
 ULONG getCS_LIMIT(VOID) { return (state._cs.limit); }
@@ -5247,15 +5362,15 @@ ULONG  getNW(VOID)  { return ((state._cr0 & 0x20000000)    ? 1 : 0); }
 ULONG  getCD(VOID)  { return ((state._cr0 & 0x40000000)    ? 1 : 0); }
 ULONG  getPG(VOID)  { return ((state._cr0 & 0x80000000)    ? 1 : 0); }
 
-ULONG getCR2(VOID) { return ((ULONG)state._cr2); }
+ULONG getCR2(VOID) { hyperv_fetch_slow(); return ((ULONG)state._cr2); }
 ULONG getCR3(VOID) { return ((ULONG)state._cr3); }
 ULONG getCR4(VOID) { return ((ULONG)state._cr4); }
 
-ULONG getDREG0(VOID) { return ((ULONG)state._dr0); }
-ULONG getDREG1(VOID) { return ((ULONG)state._dr1); }
-ULONG getDREG2(VOID) { return ((ULONG)state._dr2); }
-ULONG getDREG3(VOID) { return ((ULONG)state._dr3); }
-ULONG getDREG6(VOID) { return ((ULONG)state._dr6); }
+ULONG getDREG0(VOID) { hyperv_fetch_slow(); return ((ULONG)state._dr0); }
+ULONG getDREG1(VOID) { hyperv_fetch_slow(); return ((ULONG)state._dr1); }
+ULONG getDREG2(VOID) { hyperv_fetch_slow(); return ((ULONG)state._dr2); }
+ULONG getDREG3(VOID) { hyperv_fetch_slow(); return ((ULONG)state._dr3); }
+ULONG getDREG6(VOID) { hyperv_fetch_slow(); return ((ULONG)state._dr6); }
 ULONG getDREG7(VOID) { return ((ULONG)state._dr7); }
 
 VOID setPE(ULONG val) { MARK(REG_GROUP_CONTROL); state._cr0 = state._cr0 & (~MSW_PE) | (val & MSW_PE); }
@@ -5347,6 +5462,7 @@ VOID setSS_BASE_LIMIT_AR(ULONG base, ULONG limit, USHORT ar) {
     state._ss.base = base; state._ss.limit = limit; state._ss.ar = ar;
 }
 VOID setIDT_BASE_LIMIT(ULONG base, USHORT limit) {
+    hyperv_fetch_slow();
     MARK(REG_GROUP_TABLES);
     state._idt.base = base; state._idt.limit = limit;
 }
@@ -5362,6 +5478,7 @@ VOID moveToDebugRegister(ULONG debugRegister, ULONG src)
      * there is no separate "VCPU_DEBUG" backdoor, so just update `state`
      * and let the next flush push the DEBUG group.  The NANO/MTF-style
      * single-step is handled via RFLAGS.TF in Nano_slow_yoda(). */
+    hyperv_fetch_slow();
     MARK(REG_GROUP_DEBUG);
     switch (debugRegister) {
     case 0: state._dr0 = src; break;
