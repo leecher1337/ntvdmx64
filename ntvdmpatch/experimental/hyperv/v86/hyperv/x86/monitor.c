@@ -4169,8 +4169,23 @@ cpu_simulate(
          * Likewise fast PIT rates: the spaced ticks are released at VM exits
          * or the 500 Hz nudge, so above ~400 Hz pacing caps IRQ0 at the
          * release rate (BLOOD 961 Hz -> ~500 IRQ0/s, game slowed down). */
-        g_DelayIrqPollMode = g_exit_guest_pm &&
-                             GetTimer0InitialCount() >= WHP_DELAYED_IRQ_MIN_COUNT;
+        /* A DOS extender game keeps switching to real mode (DOS calls, the
+         * BIOS INT 8 its timer handler chains to through the DPMI host): its
+         * timer EOI then lands in real mode, and a per-exit decision dropped
+         * the tick backlog there (TimerEoiHook) -- Duke3D lost up to a third
+         * of its 268 Hz ticks, music and game slowing down in waves.  Count a
+         * guest as protected mode while it was there within the last 250 ms. */
+        {
+            static DWORD s_last_pm_tick;
+            static int   s_seen_pm;
+            DWORD now_tick = GetTickCount();
+            if (g_exit_guest_pm) {
+                s_last_pm_tick = now_tick;
+                s_seen_pm = 1;
+            }
+            g_DelayIrqPollMode = s_seen_pm && now_tick - s_last_pm_tick < 250 &&
+                                 GetTimer0InitialCount() >= WHP_DELAYED_IRQ_MIN_COUNT;
+        }
 #endif
 
         ASSERT(InterlockedDecrement(&NumTasks) < 0);

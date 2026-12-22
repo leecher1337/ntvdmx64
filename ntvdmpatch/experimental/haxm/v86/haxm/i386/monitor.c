@@ -1952,7 +1952,14 @@ Return Value:
 
         case HAX_EXIT_INTERRUPT:
             // printf("hypervisor exit interrupt\n");
-            if (*pNtVDMState & VDM_INTERRUPT_PENDING) DispatchInterrupts();
+            if (*pNtVDMState & VDM_INTERRUPT_PENDING) {
+                extern BOOL g_RmHwIntDispatched;   /* int.c: real mode IRQ dispatched by hand */
+                DispatchInterrupts();
+                if (g_RmHwIntDispatched) {
+                    g_RmHwIntDispatched = FALSE;
+                    HAXM_SET_REGS();
+                }
+            }
             break;
 
         case HAX_EXIT_TIMER:

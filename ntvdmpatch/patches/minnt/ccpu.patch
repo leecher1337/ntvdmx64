@@ -100,12 +100,31 @@
 > #endif
 --- NT4\private\mvdm\softpc.new\base\ccpu386\c_main.c
 +++ nt\private\mvdm\softpc.new\base\ccpu386\c_main.c
-3873a3874
+49a50,53
+> #include <c_seg.h>
+> 
+> /* dpmi32: real mode hardware interrupt hooked in protected mode */
+> IMPORT IBOOL DpmiRmHwIntRedirect IPT3(IU32, IntNumber, IU16 *, pCs, IU16 *, pIp);
+3873a3878
 > #ifdef BOP8086 /* This used to be BOP on 8086, but is SALC on 286+, emulate old BOP? */
-3889a3891,3893
+3889a3895,3897
 > #else   /* BOP8086 */
 >       SET_AL(GET_CF()?0xFF:0);
 > #endif  /* BOP8086 */
+4658a4667
+> 	 {
+4659a4669,4679
+> 	 /* real mode: hooked in protected mode -> DOSX reflector, not the IVT */
+> 	 if (!GET_PE())
+> 	    {
+> 	    IU16 rcs, rip;
+> 	    if (DpmiRmHwIntRedirect((IU32)cpu_hw_interrupt_number, &rcs, &rip))
+> 	       {
+> 	       load_CS_cache(rcs, (IU32)0, (CPU_DESCR *)0);
+> 	       SET_EIP(rip);
+> 	       }
+> 	    }
+> 	 }
 --- NT4\private\mvdm\softpc.new\base\ccpu386\c_page.c
 +++ nt\private\mvdm\softpc.new\base\ccpu386\c_page.c
 449a450,453

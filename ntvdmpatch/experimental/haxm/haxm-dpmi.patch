@@ -46,6 +46,128 @@
 > 	HaxmSetProtectedModeInterrupt(IntNumber, Handlers[IntNumber].Flags);
 > 	if (!fDpmiIntsHaveBeenHooked) EnableIntHooks();}
 > #endif      //i386
+689a695,815
+>     return TRUE;
+> }
+> 
+> /*
+>  * Real mode hardware interrupts that are hooked in protected mode.
+>  *
+>  * DPMI requires a hardware interrupt that occurs in real mode to go to the
+>  * client's protected mode handler first.  DOSX does that by pointing the
+>  * real mode vector at its real mode reflector (RMIntrEntryVector in DXCODE,
+>  * one 3-byte "call RMIntrReflector" per vector).  A client may overwrite the
+>  * IVT entry itself, though - DOS/4GW writes its own real mode pass-up stub
+>  * there through a flat selector - and that stub does not preserve the
+>  * interrupted code's flags: it returns through a real mode call-back with
+>  * CF/ZF from its own protected mode code and IF clear.  Duke Nukem 3D then
+>  * sees a DOS call that failed return success whenever the SB interrupt hits
+>  * the instruction after the DOS BOP.
+>  *
+>  * On x86 NT the kernel's v86 interrupt reflector sends such interrupts to
+>  * DOSX's reflector without looking at the IVT (VDM_INT_HOOKED /
+>  * DosxRmReflector in later dpmi32 versions).  The emulated CPUs use the IVT,
+>  * so they ask here first.
+>  */
+> 
+> static USHORT RmIntrEntrySeg;           // DXCODE segment the table was found in
+> static USHORT RmIntrEntryOff = 0xFFFF;  // offset of vector 0's entry, 0xFFFF = not found
+> 
+> static BOOL
+> DpmiFindRmIntrEntryVector(
+>     VOID
+>     )
+> {
+>     PUCHAR Code;
+>     ULONG Off, i;
+>     USHORT Target;
+> 
+>     if (RmIntrEntrySeg == DosxRmCodeSegment) {
+>         return RmIntrEntryOff != 0xFFFF;
+>     }
+>     RmIntrEntrySeg = DosxRmCodeSegment;
+>     RmIntrEntryOff = 0xFFFF;
+>     if (!DosxRmCodeSegment) {
+>         return FALSE;
+>     }
+> 
+>     //
+>     // 256 consecutive near calls to the same routine
+>     //
+>     Code = (PUCHAR)IntelBase + ((ULONG)DosxRmCodeSegment << 4);
+>     for (Off = 0; Off + 256 * 3 <= 0x10000; Off++) {
+>         if (Code[Off] != 0xE8) {
+>             continue;
+>         }
+>         Target = (USHORT)(Off + 3 + *(PWORD16)(Code + Off + 1));
+>         for (i = 1; i < 256; i++) {
+>             if (Code[Off + i * 3] != 0xE8 ||
+>                 (USHORT)(Off + i * 3 + 3 + *(PWORD16)(Code + Off + i * 3 + 1)) != Target) {
+>                 break;
+>             }
+>         }
+>         if (i == 256) {
+>             RmIntrEntryOff = (USHORT)Off;
+>             return TRUE;
+>         }
+>     }
+>     return FALSE;
+> }
+> 
+> BOOL
+> DpmiRmHwIntRedirect(
+>     ULONG IntNumber,
+>     PUSHORT pCs,
+>     PUSHORT pIp
+>     )
+> /*++
+> 
+> Routine Description:
+> 
+>     Called by the CPU before it dispatches a hardware interrupt in real mode.
+>     If the interrupt is hooked in protected mode and the IVT entry no longer
+>     points at DOSX's real mode reflector, returns the reflector entry for the
+>     interrupt; the interrupt is then dispatched there instead of through the
+>     IVT.
+> 
+> Return Value:
+> 
+>     TRUE if *pCs:*pIp should be used instead of the IVT entry.
+> 
+> --*/
+> {
+>     PVDM_INTERRUPTHANDLER Handlers = DpmiInterruptHandlers;
+>     USHORT Sel;
+>     PWORD16 pIvt;
+>     USHORT Ip;
+> 
+>     if (!((IntNumber >= 0x08 && IntNumber <= 0x0f) ||
+>           (IntNumber >= 0x70 && IntNumber <= 0x77))) {
+>         return FALSE;
+>     }
+> 
+>     //
+>     // Hooked by the client?  DOSX's own default handlers live in its
+>     // protected mode code segment (the one DosxIntHandlerIret is in).
+>     //
+>     Sel = Handlers[IntNumber].CsSelector;
+>     if (!Sel || (Sel & ~3) == (HIWORD(DosxIntHandlerIret) & ~3) ||
+>         (Sel & ~3) == (DosxRmCodeSelector & ~3)) {
+>         return FALSE;
+>     }
+> 
+>     if (!DpmiFindRmIntrEntryVector()) {
+>         return FALSE;
+>     }
+> 
+>     Ip = (USHORT)(RmIntrEntryOff + IntNumber * 3);
+>     pIvt = (PWORD16)(IntelBase + IntNumber * 4);
+>     if (pIvt[1] == RmIntrEntrySeg && pIvt[0] == Ip) {
+>         return FALSE;               // IVT already goes there
+>     }
+> 
+>     *pCs = RmIntrEntrySeg;
+>     *pIp = Ip;
 --- NT4\private\mvdm\dpmi32\sources.inc
 +++ nt\private\mvdm\dpmi32\sources.inc
 56a57,59

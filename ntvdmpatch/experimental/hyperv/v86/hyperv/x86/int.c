@@ -53,6 +53,62 @@ extern host_addr Start_of_M_area;
 #undef pNtVDMState
 #define pNtVDMState   ((ULONG *)(Start_of_M_area + FIXED_NTVDMSTATE_LINEAR))
 
+/*
+ * Real mode hardware interrupt that the DPMI client hooked in protected mode:
+ * dispatch it to DOSX's real mode reflector instead of through the IVT (see
+ * DpmiRmHwIntRedirect in dpmi32).  The hypervisor would vector through the
+ * IVT, where a client like DOS/4GW may have put a pass-up stub that loses the
+ * interrupted code's flags, so this one is dispatched by hand: push the real
+ * mode interrupt frame, clear IF/TF, enter the reflector.
+ */
+extern struct vcpu_state_t state;
+BOOL DpmiRmHwIntRedirect(ULONG IntNumber, PUSHORT pCs, PUSHORT pIp);
+
+static BOOL
+RmInterruptShadow(
+    VOID
+    )
+{
+    return !(getMSW() & MSW_PE) &&
+           (state._interruptibility_state.sti_blocking ||
+            state._interruptibility_state.movss_blocking);
+}
+
+static BOOL
+RmHwIntRedirect(
+    int InterruptNumber
+    )
+{
+    USHORT NewCs, NewIp, Sp;
+    PUCHAR Stack;
+    ULONG Flags;
+
+    if ((getMSW() & MSW_PE) ||
+        !DpmiRmHwIntRedirect((ULONG)InterruptNumber, &NewCs, &NewIp)) {
+        return FALSE;
+    }
+
+    /* The loop-top dispatch can run after a fast-path exit that only
+     * refreshed RFLAGS: push pending changes, then pull everything. */
+    hyperv_flush();
+    hyperv_fetch(REG_GROUP_ALL);
+    if (getMSW() & MSW_PE) {
+        return FALSE;
+    }
+
+    Stack = (PUCHAR)Start_of_M_area + ((ULONG)getSS() << 4);
+    Sp = getSP();
+    Flags = getEFLAGS();
+    Sp -= 2; *(PUSHORT)(Stack + Sp) = (USHORT)Flags;
+    Sp -= 2; *(PUSHORT)(Stack + Sp) = getCS();
+    Sp -= 2; *(PUSHORT)(Stack + Sp) = getIP();
+    setSP(Sp);
+    setEFLAGS(Flags & ~(0x200 | 0x100));        /* IF, TF */
+    setCS(NewCs);
+    setIP(NewIp);
+    return TRUE;
+}
+
 #ifdef MINNT
 #define DPMIFLAGS VdmTib.DpmiInfo.Flags
 #else
@@ -262,10 +318,11 @@ Notes:
 			 * HAXM didn't need this because its kernel driver maintained
 			 * an internal queue of pending interrupts; WHP does not. */
 			if (hyperv_pending_interruption_slot_free()
-			    && hyperv_yoda_inject_allowed()) {
+			    && hyperv_yoda_inject_allowed()
+			    && !RmInterruptShadow()) {
 				ULONG IretHookAddress = 0L;
 				int InterruptNumber = ica_intack(&IretHookAddress);
-				if (InterruptNumber != -1)
+				if (InterruptNumber != -1 && !RmHwIntRedirect(InterruptNumber))
 					hyperv_inject_interrupt((uint32_t)InterruptNumber);
 				*pNtVDMState &= ~VDM_INT_HARDWARE;
 			}

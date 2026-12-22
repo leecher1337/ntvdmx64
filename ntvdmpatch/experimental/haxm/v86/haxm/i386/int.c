@@ -53,6 +53,56 @@ extern host_addr Start_of_M_area;
 #undef pNtVDMState
 #define pNtVDMState   ((ULONG *)(Start_of_M_area + FIXED_NTVDMSTATE_LINEAR))
 
+/*
+ * Real mode hardware interrupt that the DPMI client hooked in protected mode:
+ * dispatch it to DOSX's real mode reflector instead of through the IVT (see
+ * DpmiRmHwIntRedirect in dpmi32).  The hypervisor would vector through the
+ * IVT, where a client like DOS/4GW may have put a pass-up stub that loses the
+ * interrupted code's flags, so this one is dispatched by hand: push the real
+ * mode interrupt frame, clear IF/TF, enter the reflector.
+ */
+extern struct vcpu_state_t state;
+BOOL g_RmHwIntDispatched;     /* monitor.c: registers changed, HAXM_SET_REGS */
+BOOL DpmiRmHwIntRedirect(ULONG IntNumber, PUSHORT pCs, PUSHORT pIp);
+
+static BOOL
+RmInterruptShadow(
+    VOID
+    )
+{
+    return !(getMSW() & MSW_PE) &&
+           (state._interruptibility_state.sti_blocking ||
+            state._interruptibility_state.movss_blocking);
+}
+
+static BOOL
+RmHwIntRedirect(
+    int InterruptNumber
+    )
+{
+    USHORT NewCs, NewIp, Sp;
+    PUCHAR Stack;
+    ULONG Flags;
+
+    if ((getMSW() & MSW_PE) ||
+        !DpmiRmHwIntRedirect((ULONG)InterruptNumber, &NewCs, &NewIp)) {
+        return FALSE;
+    }
+
+    Stack = (PUCHAR)Start_of_M_area + ((ULONG)getSS() << 4);
+    Sp = getSP();
+    Flags = getEFLAGS();
+    Sp -= 2; *(PUSHORT)(Stack + Sp) = (USHORT)Flags;
+    Sp -= 2; *(PUSHORT)(Stack + Sp) = getCS();
+    Sp -= 2; *(PUSHORT)(Stack + Sp) = getIP();
+    setSP(Sp);
+    setEFLAGS(Flags & ~(0x200 | 0x100));        /* IF, TF */
+    setCS(NewCs);
+    setIP(NewIp);
+    g_RmHwIntDispatched = TRUE;
+    return TRUE;
+}
+
 #ifdef MINNT
 #define DPMIFLAGS VdmTib.DpmiInfo.Flags
 #else
@@ -244,16 +294,18 @@ Notes:
 			DispatchHwInterrupt();
 		else 
 #endif
+		if (!RmInterruptShadow())   /* else retry once the STI/MOV SS shadow is over */
 		{
 			ULONG IretHookAddress = 0L;
 		    int InterruptNumber = ica_intack(&IretHookAddress);
 
 			if (InterruptNumber != -1) {
-				DeviceIoControl(hVCPU, HAX_VCPU_IOCTL_INTERRUPT, &InterruptNumber, sizeof(InterruptNumber), NULL, 0, &bytes, NULL);
+				if (!RmHwIntRedirect(InterruptNumber))
+					DeviceIoControl(hVCPU, HAX_VCPU_IOCTL_INTERRUPT, &InterruptNumber, sizeof(InterruptNumber), NULL, 0, &bytes, NULL);
 				SbStreamNoteInject((ULONG)InterruptNumber);
 			}
+			*pNtVDMState &= ~VDM_INT_HARDWARE;
 		}
-		*pNtVDMState &= ~VDM_INT_HARDWARE;
     }
 
 
