@@ -1,12 +1,25 @@
 --- NT4\private\mvdm\softpc.new\base\system\timer.c
 +++ nt\private\mvdm\softpc.new\base\system\timer.c
-109a110,114
+109a110,127
 > #ifdef HAXM
 > /* nt_eoi.c: set by the WHP monitor when host_DelayHwInterrupt delays are real
 >  * (wall-clock) instead of the untimed quick events of HAXM/WHP builds. */
 > extern volatile ULONG g_DelayIrqPollMode;
+> /* Ticks of the last heartbeat batch (TimerGenerateMultipleInterrupts).
+>  * Timed delays: when more than one batch is owed to the guest -- raised
+>  * but not yet EOIed (EoiPending) plus not yet raised (EoiIntsPending) --
+>  * the timer has fallen behind for good, so queued ticks follow the EOI at
+>  * half spacing until it has caught up.  At the full spacing (9/10 of the
+>  * PIT period) it only kept up while the guest's timer handler took less
+>  * than 1/10 of a period; Duke3D's (268 Hz, chaining to the BIOS INT 8 in
+>  * real mode through DOSX) takes more on WHP: ~235 of 268 IRQ0/s, game and
+>  * music ~12% slow.  Half spacing while merely within the current batch
+>  * bunched DOOM's 140 Hz ticks and made its sound effects stutter. */
+> static ULONG TimerBatch = 1;
+> #define TIMER_POLL_DELAY() \
+>     (EoiPending + EoiIntsPending > TimerBatch ? timer_delay_size / 2 : timer_delay_size)
 > #endif
-428a434,495
+428a447,508
 > #if defined(NTVDM) && defined(HAXM)
 > extern void GetPerfCounterUsecs(struct host_timeval *time, PLARGE_INTEGER pliTime);
 > 
@@ -69,11 +82,11 @@
 > }
 > #endif /* NTVDM && HAXM */
 > 
-1030a1098,1100
+1030a1111,1113
 > #ifdef HAXM
 >         unsigned long oldModulo = pcu->initialCount;
 > #endif
-1060a1131,1138
+1060a1144,1151
 > #ifdef HAXM
 >             /* ... but not when the same count is merely re-armed.  The
 >              * heartbeat queues a burst of IRQ0s (18.2 Hz on HAXM/WHP), and
@@ -82,27 +95,26 @@
 >              * -> 8-60 IRQ0/s instead of 72.8, game in slow motion. */
 >             if (modulo != oldModulo)
 > #endif
-1104a1183,1186
+1104a1196,1199
 > #ifdef HAXM
 >         if (pcu == &timers[0])
 >             countread = timer0_bda_synced_count(countread);
 > #endif
-2160a2243,2256
+2036a2132,2134
 > #ifdef HAXM
->         /* Timed delays (poll mode): queued ticks follow the EOI at half the
->          * normal spacing.  At the full spacing (9/10 of the PIT period) the
->          * timer only kept up while the guest's timer handler took less than
->          * 1/10 of a period; Duke3D's (268 Hz, chaining to the BIOS INT 8 in
->          * real mode through DOSX) takes more on WHP, so it fell behind for
->          * good: ~235 of 268 IRQ0/s, game and music ~12% slow. */
+>     TimerBatch = n > 0 ? (ULONG)n : 1;
+> #endif
+2160a2259,2267
+> #ifdef HAXM
+>         /* Timed delays: catch up when behind (see TimerBatch). */
 >         if (g_DelayIrqPollMode)
 >             host_DelayHwInterrupt(CPU_TIMER_INT,
 >                                   0,
->                                   timer_delay_size / 2
+>                                   TIMER_POLL_DELAY()
 >                                   );
 >         else
 > #endif
-2171a2268,2313
+2171a2279,2324
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -142,16 +154,16 @@
 >         if (g_DelayIrqPollMode) {
 >             if (host_DelayHwInterrupt(CPU_TIMER_INT,
 >                                       EoiIntsPending,
->                                       timer_delay_size / 2
+>                                       TIMER_POLL_DELAY()
 >                                       ))
 >                {
 >                 EoiPending = EoiIntsPending;
 >                 }
 >             }
 > #else
-2178a2321
+2178a2332
 > #endif
-2291a2435,2444
+2291a2446,2455
 > #ifdef HAXM
 >                             /* Timed delays (WHP): spread this heartbeat's n
 >                              * ticks over 9/10 of the interval, i.e. close to
