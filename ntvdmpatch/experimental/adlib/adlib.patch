@@ -1,3 +1,34 @@
+--- NT4\private\mvdm\bin86\autoexec.nt
++++ nt\private\mvdm\bin86\autoexec.nt
+16c16
+< REM The following line enables Sound Blaster 2.0 support on NTVDM.
+---
+> REM The following line enables Sound Blaster support on NTVDM.
+18c18
+< REM    SET BLASTER=A220 I5 D1 P330
+---
+> REM    SET BLASTER=A220 I5 D1 H5 P330 T6
+22a23
+> REM        H    specifies the 16-bit DMA channel (Sound Blaster 16 only)
+29c30
+< REM                 6 - SOund Blaster 16/AWE 32/32/64
+---
+> REM                 6 - Sound Blaster 16/AWE 32/32/64
+34,36c35,40
+< REM    match the real hardware setting.)  NTVDM supports Sound Blaster 2.0 only.
+< REM    The T switch must be set to 3, if specified.
+< SET BLASTER=A220 I5 D1 P330 T3
+---
+> REM    match the real hardware setting.)  NTVDM emulates a Sound Blaster 16
+> REM    if T is 6 and a Sound Blaster 2.0 for any other T value.  Without H,
+> REM    the Sound Blaster 16 transfers 16-bit sound over the 8-bit DMA channel.
+> REM    (Setting NTVDM_SB_LEGACY=1 selects the old DSP engine, which is always
+> REM    a Sound Blaster 2.0.)
+> SET BLASTER=A220 I5 D1 H5 P330 T6
+38c42
+< REM To disable the sound blaster 2.0 support on NTVDM, specify an invalid
+---
+> REM To disable the sound blaster support on NTVDM, specify an invalid
 --- NT4\private\mvdm\softpc.new\host\src\nt_sb.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sb.c
 45a46,50
@@ -6,41 +37,90 @@
 > TIMEGETTIMEPROC          timeGetTimeProc;
 > 
 > 
-260a266,269
+57a63,66
+> extern ULONG  SbCardType;       // BLASTER Tx (nt_sbstream.c): 6 = SB16
+> extern USHORT SbHdmaChannel;    // BLASTER Hx, 0xFFFF = none
+> VOID SbStreamAckIrq16(VOID);
+> static BOOL bPort2xF = FALSE;   // SB16 16-bit IRQ acknowledge port hooked
+260a270,273
 >     timeKillEventProc = (TIMEKILLEVENTPROC) GetProcAddress(hWinmm, "timeKillEvent");
 >     timeSetEventProc = (TIMESETEVENTPROC) GetProcAddress(hWinmm, "timeSetEvent");
 >     timeGetTimeProc = (TIMEGETTIMEPROC) GetProcAddress(hWinmm, "timeGetTime");
 > 
-269c278,279
+269c282,283
 <         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc) {
 ---
 >         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc &&
 > 		timeKillEventProc && timeSetEventProc && timeGetTimeProc) {
-634a645,646
+518a533,539
+>     // SB16 16-bit IRQ acknowledge (2xFh). Optional: reads return FFh
+>     // unless the card is an SB16.
+>     //
+> 
+>     bPort2xF = ConnectPorts(BasePort + 0xF, BasePort + 0xF);
+> 
+>     //
+554a576,579
+>     if (bPort2xF) {
+>         DisconnectPorts(BasePort + 0xF, BasePort + 0xF);
+>         bPort2xF = FALSE;
+>     }
+634a660,668
+>     case 0xF:
+>         //
+>         // SB16: reading 2xFh acknowledges the 16-bit DMA interrupt.
+>         //
+>         SbStreamAckIrq16();
+>         break;
+> 
 > 	case 0x0:
 > 	case 0x2:
-668a681
+668a703
 > 	case ADLIB_STATUS_PORT+2:
-736a750
+736a772
 > 	case 0x0:
-740a755,757
+740a777,779
 > 	case 0x02:
 >         port = ADLIB_REGISTER_SELECT_PORT+2;
 >         break;
-741a759,760
+741a781,782
 > 	case 0x1:
 > 	case 0x3:
-833a853,857
+833a875,879
 > 	case ADLIB_REGISTER_SELECT_PORT+2:
 >         DisplaySbMode(DISPLAY_ADLIB);
 >         FMRegisterSelectWord(data);
 >         break;
 > 
-834a859
+834a881
 > 	case ADLIB_DATA_PORT+2:
+896a944,945
+>     ULONG cardType = 3;             // no Tx: SB 2.0
+>     USHORT hdma = 0xFFFF;           // no Hx: no 16-bit channel
+942a992,1003
+>         case 'H':
+>         case 'h':
+>             if (sscanf(&Buffer[++i], "%x", &tmp) == 1 && tmp < 8) {
+>                 hdma = tmp;
+>             }
+>             break;
+>         case 'T':
+>         case 't':
+>             if (sscanf(&Buffer[++i], "%x", &tmp) == 1) {
+>                 cardType = tmp;
+>             }
+>             break;
+956,957c1017,1020
+<     dprintf2(("Base %x, DMA %x, INT %x, MPU %x",
+<                basePort, SbDmaChannel, SbInterrupt, mpuBasePort));
+---
+>     SbCardType = cardType;
+>     SbHdmaChannel = hdma;
+>     dprintf2(("Base %x, DMA %x, INT %x, MPU %x, HDMA %x, T%u",
+>                basePort, SbDmaChannel, SbInterrupt, mpuBasePort, hdma, cardType));
 --- NT4\private\mvdm\softpc.new\host\src\nt_sbdsp.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sbdsp.c
-26a27,47
+26a27,50
 > //
 > // DOSBox-style DSP DMA engine (nt_sbstream.c). When SbStreamEnabled()
 > // returns TRUE it handles all DSP DMA output and the code below only
@@ -59,31 +139,55 @@
 > VOID SbStreamRaiseIrq(VOID);
 > VOID SbStreamTerminate(VOID);
 > VOID SbStreamUnknownCmd(BYTE cmd);
+> BOOL SbStreamDspWrite(BOOL command, BYTE data);
+> BOOL SbStreamDspRead(BYTE *data);
+> BOOL SbStreamDspPending(VOID);
 > 
 > #define DSP_WRITE_SILENCE   0x80    // output silence block (8-bit length)
 > 
-172c193,195
+172c196,198
 <     DirectModeSingleByteWrite
 ---
 >     DirectModeSingleByteWrite,
 >     SilenceFirstByte,
 >     SilenceSecondByte
-513a537
+513a540
 >     SbStreamTerminate();
-570a595,600
+570c597,603
+<     *data = DSPReadState != NothingToRead ? 0xFF : 0x7F;
+---
+>     *data = (DSPReadState != NothingToRead || SbStreamDspPending()) ? 0xFF : 0x7F;
 > 
 >     //
 >     // Reading 2xEh acknowledges the 8-bit DMA interrupt.
 >     //
 > 
 >     SbStreamAckIrq();
-770a801,805
+595a629,636
+>     //
+>     // SB16 replies (version, copyright) queued by nt_sbstream.c
+>     //
+> 
+>     if (SbStreamDspRead(data)) {
+>         return;
+>     }
+> 
+700a742,749
+>     //
+>     // SB16 (BLASTER T6): DSP 4.xx commands are handled by nt_sbstream.c
+>     //
+> 
+>     if (SbStreamDspWrite(DSPWriteState == WriteCommand, data)) {
+>         return;
+>     }
+> 
+770a820,824
 >         if (SbStreamEnabled()) {
 >             DisplaySbMode(DISPLAY_SINGLE);
 >             SbStreamStart(FALSE, FALSE);
 >             break;
 >         }
-796a832,841
+796a851,860
 >     case SilenceFirstByte:
 >         blockSize = (DWORD)data;
 >         DSPWriteState = SilenceSecondByte;
@@ -94,43 +198,43 @@
 >         SbStreamSilence(blockSize + (((DWORD)data) << 8));
 >         break;
 > 
-903a949,952
+903a968,971
 >         if (SbStreamEnabled()) {
 >             SbStreamRaiseIrq();
 >             break;
 >         }
-928a978,981
+928a997,1000
 >         if (SbStreamEnabled()) {
 >             SbStreamPause(TRUE);
 >             break;
 >         }
-933a987,990
+933a1006,1009
 >         if (SbStreamEnabled()) {
 >             SbStreamPause(FALSE);
 >             break;
 >         }
-938a996,999
+938a1015,1018
 >         if (SbStreamEnabled()) {
 >             SbStreamExitAuto();
 >             break;
 >         }
-951a1013,1016
+951a1032,1035
 >         if (SbStreamEnabled()) {
 >             SbStreamStart(FALSE, TRUE);
 >             break;
 >         }
-961a1027,1031
+961a1046,1050
 >         if (SbStreamEnabled()) {
 >             DisplaySbMode(DISPLAY_AUTO);
 >             SbStreamStart(TRUE, FALSE);
 >             break;
 >         }
-991a1062,1065
+991a1081,1084
 >         if (SbStreamEnabled()) {
 >             SbStreamStart(TRUE, TRUE);
 >             break;
 >         }
-999a1074,1082
+999a1093,1101
 >     case DSP_WRITE_SILENCE:
 >         if (SbStreamEnabled()) {
 >             dprintf2(("Cmd- DSP silence"));
@@ -140,9 +244,9 @@
 >         dprintf2(("Unrecognized DSP command %2X", command));
 >         break;
 > 
-1000a1084
+1000a1103
 >         SbStreamUnknownCmd(command);
-1027a1112,1130
+1027a1131,1149
 >     if (SbStreamEnabled()) {
 > 
 >         //
@@ -162,10 +266,10 @@
 >         return;
 >     }
 > 
-1527a1631,1632
+1527a1650,1651
 >     SbStreamSpeaker(On);
 > 
-2182a2288,2291
+2182a2307,2310
 > 
 >     if (SbStreamActive()) {
 >         return;                 // DMA registers are updated live
@@ -225,17 +329,34 @@
 > 		}
 --- NT4\private\mvdm\softpc.new\host\src\nt_sbmxr.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sbmxr.c
-22a23,26
+8a9
+> *    and, when the card is an SB16 (BLASTER T6), the CT1745 mixer.
+22a24,36
 > VOID SbStreamSetMixer(BYTE master, BYTE voice);
 > BOOL FmSetVolume(void *pFm, BYTE ubLeftVolume, BYTE ubRightVolume);
 > static void MixerApplyFmGain(void);
+> BOOL SbStreamSb16(VOID);
+> VOID SbStreamSetGain(LONG left, LONG right);
+> VOID SbStreamSetProStereo(BOOL stereo);
+> BYTE SbStreamIrqStatus(VOID);
+> extern USHORT SbHdmaChannel;
+> static BOOL Mx16Read(BYTE *data);
+> static BOOL Mx16Write(BYTE data);
 > 
-44c48,49
+> static BYTE MixerIndex;    // last index written to the address port
+> 
+44c58,59
 <     MixerVoiceVolume
 ---
 >     MixerVoiceVolume,
 >     MixerUnknown           // register not on the CT1335 (e.g. SB Pro 04h/22h/0Eh)
-133a139,147
+68a84,86
+>     if (Mx16Read(data)) {
+>         return;
+>     }
+113a132
+>     MixerIndex = data;
+133a153,161
 >     default:
 >         //
 >         // Unknown register (e.g. SB Pro voice L/R 04h): must not keep the
@@ -245,14 +366,18 @@
 >         //
 >         MixerState = MixerUnknown;
 >         break;
-236a251,252
+158a187,189
+>     if (Mx16Write(data)) {
+>         return;
+>     }
+236a268,269
 >     SbStreamSetMixer(MixerSettings.MasterVolume, MixerSettings.VoiceVolume);
 >     MixerApplyFmGain();                             // master scales FM too
-271a288
+271a305
 >     SbStreamSetMixer(MixerSettings.MasterVolume, MixerSettings.VoiceVolume);
-314a332
+314a349
 >     MixerApplyFmGain();
-329a348,364
+329a365,589
 > //
 > // FM emulator (nt_sbfmemu.c): software gain from the mixer FM and master
 > // registers. Reset level 4 = unity (a plain SB 2.0 has no mixer), lower
@@ -269,6 +394,214 @@
 >     ULONG g = ((f >= 4 ? 256 : f * 64) * (m >= 4 ? 256 : m * 64)) >> 8;
 > 
 >     FmSetVolume(NULL, (BYTE)(g >= 256 ? 255 : g), (BYTE)(g >= 256 ? 255 : g));
+> }
+> 
+> /*****************************************************************************
+> *
+> *    CT1745 (SB16) mixer
+> *
+> *    Register file 00h-FFh; volumes in 30h-3Bh use bits 7-3 (0-31, 2 dB
+> *    steps). The SB Pro registers (04h, 0Ah, 22h, 26h, 28h, 2Eh) are views
+> *    of the SB16 ones. As with the CT1335 mapping above, the reset level
+> *    (24) is unity gain, every step below attenuates by 2 dB, level 0 mutes
+> *    and higher levels stay at unity (no amplification, no clipping).
+> *
+> *****************************************************************************/
+> 
+> static BYTE Mx16Reg[256];
+> static BOOL Mx16Inited = FALSE;
+> 
+> static LONG
+> Mx16Gain(
+>     BYTE reg                            // 5-bit level in bits 7-3
+>     )
+> {
+>     LONG lvl = reg >> 3;
+>     LONG g = 256 << 8;                  // 16.16
+>     LONG i;
+> 
+>     if (lvl == 0) {
+>         return 0;
+>     }
+>     for (i = lvl; i < 24; i++) {
+>         g = (g * 203) >> 8;             // -2 dB (x 0.793)
+>     }
+>     return g >> 8;
+> }
+> 
+> static void
+> Mx16Apply(
+>     void
+>     )
+> {
+>     LONG ml = Mx16Gain(Mx16Reg[0x30]), mr = Mx16Gain(Mx16Reg[0x31]);
+>     LONG fl, fr;
+> 
+>     SbStreamSetGain((ml * Mx16Gain(Mx16Reg[0x32])) >> 8,
+>                     (mr * Mx16Gain(Mx16Reg[0x33])) >> 8);
+>     fl = (ml * Mx16Gain(Mx16Reg[0x34])) >> 8;
+>     fr = (mr * Mx16Gain(Mx16Reg[0x35])) >> 8;
+>     FmSetVolume(NULL, (BYTE)(fl >= 256 ? 255 : fl), (BYTE)(fr >= 256 ? 255 : fr));
+>     SbStreamSetProStereo((Mx16Reg[0x0E] & 0x02) != 0);
+> }
+> 
+> static void
+> Mx16Reset(
+>     void
+>     )
+> {
+>     RtlZeroMemory(Mx16Reg, sizeof(Mx16Reg));
+>     Mx16Reg[0x30] = Mx16Reg[0x31] = 0xC0;   // master
+>     Mx16Reg[0x32] = Mx16Reg[0x33] = 0xC0;   // voice
+>     Mx16Reg[0x34] = Mx16Reg[0x35] = 0xC0;   // FM
+>     Mx16Reg[0x3C] = 0x1F;                   // output switches
+>     Mx16Reg[0x3D] = 0x15;                   // input switches left
+>     Mx16Reg[0x3E] = 0x0B;                   // input switches right
+>     Mx16Reg[0x44] = Mx16Reg[0x45] = 0x80;   // treble
+>     Mx16Reg[0x46] = Mx16Reg[0x47] = 0x80;   // bass
+>     Mx16Apply();
+> }
+> 
+> //
+> // SB Pro 4-bit L/R nibbles <-> SB16 5-bit registers
+> //
+> static void
+> Mx16SetPair(
+>     BYTE reg,
+>     BYTE data
+>     )
+> {
+>     Mx16Reg[reg] = (BYTE)((data & 0xF0) | 0x08);
+>     Mx16Reg[reg + 1] = (BYTE)(((data & 0x0F) << 4) | 0x08);
+> }
+> 
+> static BYTE
+> Mx16GetPair(
+>     BYTE reg
+>     )
+> {
+>     return (BYTE)((Mx16Reg[reg] & 0xF0) | (Mx16Reg[reg + 1] >> 4));
+> }
+> 
+> static BOOL
+> Mx16Active(
+>     void
+>     )
+> {
+>     if (!SbStreamSb16()) {
+>         return FALSE;
+>     }
+>     if (!Mx16Inited) {
+>         Mx16Inited = TRUE;
+>         Mx16Reset();
+>     }
+>     return TRUE;
+> }
+> 
+> static BOOL
+> Mx16Write(
+>     BYTE data
+>     )
+> {
+>     BYTE i = MixerIndex;
+> 
+>     if (!Mx16Active()) {
+>         return FALSE;
+>     }
+>     switch (i) {
+>     case 0x00:
+>         Mx16Reset();
+>         return TRUE;
+>     case 0x04:                          // voice
+>         Mx16SetPair(0x32, data);
+>         break;
+>     case 0x0A:                          // mic (3 bit)
+>         Mx16Reg[0x3A] = (BYTE)(((data & 0x07) << 5) | 0x18);
+>         break;
+>     case 0x22:                          // master
+>         Mx16SetPair(0x30, data);
+>         break;
+>     case 0x26:                          // FM
+>         Mx16SetPair(0x34, data);
+>         break;
+>     case 0x28:                          // CD
+>         Mx16SetPair(0x36, data);
+>         break;
+>     case 0x2E:                          // line
+>         Mx16SetPair(0x38, data);
+>         break;
+>     case 0x80:                          // IRQ select: fixed by BLASTER
+>     case 0x81:                          // DMA select: fixed by BLASTER
+>     case 0x82:                          // IRQ status: read only
+>         return TRUE;
+>     default:
+>         if (i >= 0x30 && i <= 0x3B) {
+>             data &= 0xF8;
+>         }
+>         Mx16Reg[i] = data;
+>         break;
+>     }
+>     Mx16Apply();
+>     return TRUE;
+> }
+> 
+> static BOOL
+> Mx16Read(
+>     BYTE *data
+>     )
+> {
+>     BYTE i = MixerIndex;
+>     BYTE v;
+> 
+>     if (!Mx16Active()) {
+>         return FALSE;
+>     }
+>     switch (i) {
+>     case 0x04:
+>         v = Mx16GetPair(0x32);
+>         break;
+>     case 0x0A:
+>         v = (BYTE)(Mx16Reg[0x3A] >> 5);
+>         break;
+>     case 0x22:
+>         v = Mx16GetPair(0x30);
+>         break;
+>     case 0x26:
+>         v = Mx16GetPair(0x34);
+>         break;
+>     case 0x28:
+>         v = Mx16GetPair(0x36);
+>         break;
+>     case 0x2E:
+>         v = Mx16GetPair(0x38);
+>         break;
+>     case 0x80:
+>         switch (SbInterrupt) {
+>         case 2:  v = 0x01; break;
+>         case 5:  v = 0x02; break;
+>         case 7:  v = 0x04; break;
+>         case 10: v = 0x08; break;
+>         default: v = 0x00; break;
+>         }
+>         break;
+>     case 0x81:
+>         v = 0;
+>         if (SbDmaChannel < 4) {
+>             v |= (BYTE)(1 << SbDmaChannel);
+>         }
+>         if (SbHdmaChannel >= 5 && SbHdmaChannel <= 7) {
+>             v |= (BYTE)(1 << SbHdmaChannel);
+>         }
+>         break;
+>     case 0x82:
+>         v = (BYTE)(SbStreamIrqStatus() | 0x20);
+>         break;
+>     default:
+>         v = Mx16Reg[i];
+>         break;
+>     }
+>     *data = v;
+>     return TRUE;
 > }
 --- NT4\private\mvdm\softpc.new\host\inc\nt_sb.h
 +++ nt\private\mvdm\softpc.new\host\inc\nt_sb.h
