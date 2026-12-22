@@ -423,6 +423,19 @@ You forgot to disable QuickEdit mode of the windows console.
 See: https://github.com/leecher1337/ntvdmx64/issues/80
 
 
+In a game the mouse buttons work, but the mouse cursor doesn't move
+---------------------------------------------------------------------------
+Some DOS programs (i.e. Indiana Jones and the Fate of Atlantis and other
+LucasArts adventures) don't read the absolute mouse position, but only the
+relative mouse movement. In a window with a visible Windows mouse pointer,
+NTVDM only reports the absolute position, so these programs never see the
+mouse move.
+Open the system menu of the console window (Alt+Space) and select
+"Hide Mouse Pointer". NTVDM then captures the mouse and reports relative
+movement to the program. Select "Display Mouse Pointer" in the same menu
+to release the mouse again.
+
+
 When launching a DOS program from a user's console, it doesn't start on
 first launch and on second launch, I get System Error 4001h
 ---------------------------------------------------------------------------
