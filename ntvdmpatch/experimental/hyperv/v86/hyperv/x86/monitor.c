@@ -3874,7 +3874,6 @@ static int hyperv_adlib_delay_collapse(const WHV_RUN_VP_EXIT_CONTEXT *exit,
             WHV_REGISTER_NAME  gn[2] = { WHvX64RegisterRbx, WHvX64RegisterRdx };
             WHV_REGISTER_VALUE gv[2] = {0};
             LONG   n;
-            UINT64 rcx = exit->IoPortAccess.Rcx;
             UINT64 rdx, fl;
             if (FAILED(WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex, gn, 2, gv)))
                 return 0;
@@ -3883,7 +3882,9 @@ static int hyperv_adlib_delay_collapse(const WHV_RUN_VP_EXIT_CONTEXT *exit,
                 return 0;
             for (k = 0; k < n; k++)
                 al = hyperv_adlib_reread(port);
-            rdx = dmx ? ((gv[1].Reg64 & ~0xFFFFFFFFull) | (rcx & 0xFFFF))
+            /* DMX form: mov dx,cx / in al,dx -> DX is the port just read.
+             * (IoPortAccess.Rcx is only filled in for string I/O.) */
+            rdx = dmx ? ((gv[1].Reg64 & ~0xFFFFFFFFull) | (USHORT)port)
                       : gv[1].Reg64;
             /* test ebx,ebx with ebx=0: ZF=PF=1, SF=OF=CF=0 (AF undefined) */
             fl = (exit->VpContext.Rflags & ~0x8C5ull) | 0x44;
