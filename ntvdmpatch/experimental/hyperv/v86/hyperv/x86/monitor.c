@@ -2652,6 +2652,37 @@ static DWORD alu_compute(int op, DWORD a, DWORD b, int sz, DWORD *ef)
     return res;
 }
 
+/* Source segment base for MOVS/LODS: DS unless the instruction carries a
+ * segment-override prefix (e.g. `ES: REP MOVSB` copying VRAM to VRAM when
+ * scrolling).  The exit's GPA covers only one operand, so the string handlers
+ * compute addresses themselves and must honor the override.  CS/DS/ES are in
+ * state (pull_vram); SS/FS/GS are fetched here -- rare. */
+static DWORD vram_src_seg_base(DWORD cur_lin, int prefix_sz)
+{
+    int i;
+    WHV_REGISTER_NAME nm = WHvX64RegisterDs;
+    WHV_REGISTER_VALUE v;
+    BYTE ov = 0;
+
+    for (i = 0; i < prefix_sz; i++) {
+        BYTE p = (BYTE)sw_step_read_byte(cur_lin + i);
+        if (p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x64 || p == 0x65)
+            ov = p;                     /* last one wins, like the CPU */
+    }
+    switch (ov) {
+    case 0x26: return (DWORD)state._es.base;
+    case 0x2E: return (DWORD)state._cs.base;
+    case 0x36: nm = WHvX64RegisterSs; break;
+    case 0x64: nm = WHvX64RegisterFs; break;
+    case 0x65: nm = WHvX64RegisterGs; break;
+    default:   return (DWORD)state._ds.base;
+    }
+    memset(&v, 0, sizeof(v));
+    if (FAILED(WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex, &nm, 1, &v)))
+        haxmvm_panic("WHvGetVirtualProcessorRegisters(VRAM seg override) failed");
+    return (DWORD)v.Segment.Base;
+}
+
 /* Decode the faulting instruction and replay its A0000 access.  Returns TRUE
  * if fully handled (state GPRs + RIP advanced), FALSE to fall back. */
 static BOOL hyperv_emulate_vram_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
@@ -2722,7 +2753,7 @@ static BOOL hyperv_emulate_vram_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
                    : (d.inst_id == I_MOVSW || d.inst_id == I_R_MOVSW) ? 2 : 4;
         int   a32  = (d.address_size == ADDR_32);
         int   step = getDF() ? -sz : sz;
-        DWORD ds   = (DWORD)state._ds.base;   /* segment override ignored */
+        DWORD ds   = vram_src_seg_base(cur_lin, d.prefix_sz);  /* ES: is never overridden */
         DWORD es   = (DWORD)state._es.base;
         DWORD esi  = a32 ? getESI() : getSI();
         DWORD edi  = a32 ? getEDI() : getDI();
@@ -2747,7 +2778,7 @@ static BOOL hyperv_emulate_vram_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
                    : (d.inst_id == I_LODSW || d.inst_id == I_R_LODSW) ? 2 : 4;
         int   a32  = (d.address_size == ADDR_32);
         int   step = getDF() ? -sz : sz;
-        DWORD ds   = (DWORD)state._ds.base;
+        DWORD ds   = vram_src_seg_base(cur_lin, d.prefix_sz);
         DWORD esi  = a32 ? getESI() : getSI();
         DWORD cnt  = rep ? (a32 ? getECX() : getCX()) : 1;
         DWORD v    = vram_reg_get(sz, 0);
@@ -2902,10 +2933,20 @@ static BYTE *vi_r8p(unsigned n)
     return (n < 4) ? (BYTE *)&state._regs[n] : (BYTE *)&state._regs[n - 4] + 1;
 }
 
+static BOOL   vi_pm;                     /* this run is in protected mode */
+static BOOL   vi_gdt_valid;              /* PM: GDTR fetched this run */
+static DWORD  vi_gdt_base, vi_gdt_limit;
+static USHORT vi_cs_limit;               /* PM: last valid IP */
 static DWORD  vi_ss_base;
 static USHORT vi_ss_sel;
 static BOOL   vi_ss_valid;
-static DWORD vi_get_ss_base(void)
+static BOOL   vi_ss_full;                 /* PM: 64K expand-up, usable for data */
+static USHORT vi_ss_lo, vi_ss_hi;         /* PM: valid SP offsets (stack ops) */
+/* SS for stack ops (PUSH/POP/CALL/RET).  Protected mode also accepts a
+ * short or expand-down 16-bit stack (DOS extenders use both); the valid SP
+ * range is kept in vi_ss_lo..vi_ss_hi and STK_CHECK_* stay inside it.  A
+ * 32-bit (B=1) stack uses ESP and is left to the CPU. */
+static DWORD vi_get_stack_base(void)
 {
     if (!vi_ss_valid) {
         WHV_REGISTER_NAME  nm = WHvX64RegisterSs;
@@ -2913,11 +2954,32 @@ static DWORD vi_get_ss_base(void)
         memset(&v, 0, sizeof(v));
         if (FAILED(WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex, &nm, 1, &v)))
             return 0xFFFFFFFF;
+        vi_ss_lo = 0; vi_ss_hi = 0xFFFF; vi_ss_full = TRUE;
+        if (vi_pm) {
+            if (v.Segment.Default || !v.Segment.Present)
+                return 0xFFFFFFFF;
+            if (v.Segment.SegmentType & 0x4) {          /* expand-down */
+                if (v.Segment.Limit >= 0xFFFFu) return 0xFFFFFFFF;
+                vi_ss_lo = (USHORT)(v.Segment.Limit + 1);
+                vi_ss_full = FALSE;
+            } else if (v.Segment.Limit < 0xFFFFu) {
+                vi_ss_hi = (USHORT)v.Segment.Limit;
+                vi_ss_full = FALSE;
+            }
+        }
         vi_ss_base  = (DWORD)v.Segment.Base;
         vi_ss_sel   = v.Segment.Selector;
         vi_ss_valid = TRUE;
     }
     return vi_ss_base;
+}
+
+/* SS as a data segment ([BP] addressing, SS: override, MOV r/m,SS): only a
+ * full 64K expand-up one, like DS/ES (vi_pm_seg_ok) -- no limit checks there */
+static DWORD vi_get_ss_base(void)
+{
+    DWORD b = vi_get_stack_base();
+    return (b == 0xFFFFFFFF || !vi_ss_full) ? 0xFFFFFFFF : b;
 }
 
 /* write a real-mode data segment register back to the VCPU (the trapped-VRAM
@@ -2933,15 +2995,133 @@ static void vi_set_seg(WHV_REGISTER_NAME nm, segment_desc_t *s, USHORT sel)
         haxmvm_panic("WHvSetVirtualProcessorRegisters(VRAM interp seg) failed");
 }
 
+/* Protected-mode run (16-bit, no paging, 64K writable data segments; see
+ * vi_pm_entry_ok).  DS/ES loads read the descriptor from the LDT/GDT
+ * (vi_pm_seg_load); far transfers and other segment loads stop the run. */
+#ifndef LDT_SIZE
+#define LDT_SIZE 0x1FFF                    /* inc/dpmi.h */
+#endif
+static BOOL  vi_io_ok;                    /* PM: CPL <= IOPL, IN/OUT/CLI/STI allowed */
+static DWORD vi_ram_page = 0xFFFFFFFFu;   /* last extended page seen as RAM */
+extern half_word sas_memory_type(ULONG addr);   /* sas.c */
+#define VI_SAS_RAM 0                      /* SAS_RAM in both sas.h variants */
+
+/* A 16-bit protected-mode data segment the interpreter can address like a
+ * real-mode one: present, writable data, not expand-down, a full 64K limit
+ * (so every 16-bit offset is inside it and the wrap rules are the same). */
+static BOOL vi_pm_seg_ok(const segment_desc_t *s)
+{
+    return s->present && s->desc && !(s->type & 0x8) && (s->type & 0x2) &&
+           !(s->type & 0x4) && s->limit >= 0xFFFFu;
+}
+
+/* Run in protected mode only for 16-bit code without paging whose DS and ES
+ * pass vi_pm_seg_ok (SS is checked when first used, vi_get_ss_base). */
+static BOOL vi_pm_entry_ok(void)
+{
+    unsigned cpl, iopl;
+
+    if ((state._cr0 & 0x80000000u) || state._cs.operand_size)
+        return FALSE;
+    if (!vi_pm_seg_ok(&state._ds) || !vi_pm_seg_ok(&state._es))
+        return FALSE;
+    cpl  = state._cs.selector & 3u;
+    iopl = (unsigned)((state._eflags >> 12) & 3u);
+    vi_io_ok = cpl <= iopl;
+    return TRUE;
+}
+
+/* Protected mode: load DS/ES from an LDT or GDT selector the way the CPU
+ * would, for descriptors vi_pm_seg_ok accepts (anything else -- null
+ * selector, code, read-only, expand-down, short limit, privilege -- returns
+ * FALSE and the caller stops so the CPU does it).  The LDT is DOSX's table in
+ * VDM memory (Ldt, dpmi32 DpmiPassTableAddress), which is what the guest's
+ * LDTR points at; the GDT (DOSX's own segments, e.g. 0058h/0060h) is read at
+ * GDTR's base -- no paging, so linear == VDM memory.  Sets the descriptor's
+ * accessed bit like the CPU. */
+static BOOL vi_pm_seg_load(USHORT sel, segment_desc_t *out)
+{
+    LDT_ENTRY *e;
+    DWORD      limit;
+
+    if (sel < 4u)
+        return FALSE;
+    if (!(sel & 4u)) {
+        if (!vi_gdt_valid) {
+            WHV_REGISTER_NAME  nm = WHvX64RegisterGdtr;
+            WHV_REGISTER_VALUE v;
+            memset(&v, 0, sizeof(v));
+            if (FAILED(WHvGetVirtualProcessorRegisters(g_Partition, g_VpIndex, &nm, 1, &v)))
+                return FALSE;
+            vi_gdt_base  = (DWORD)v.Table.Base;
+            vi_gdt_limit = v.Table.Limit;
+            vi_gdt_valid = TRUE;
+        }
+        if ((DWORD)(sel | 7u) > vi_gdt_limit ||
+            vi_gdt_base + (sel & ~7u) + 8u > (DWORD)VdmSize ||
+            vi_gdt_base + (sel & ~7u) < vi_gdt_base)
+            return FALSE;
+        e = (LDT_ENTRY *)((BYTE *)Start_of_M_area + vi_gdt_base + (sel & ~7u));
+    } else {
+        if (Ldt == NULL || (sel >> 3) >= LDT_SIZE)
+            return FALSE;
+        e = &Ldt[sel >> 3];
+    }
+    limit = (DWORD)e->LimitLow | ((DWORD)e->HighWord.Bits.LimitHi << 16);
+    if (e->HighWord.Bits.Granularity)
+        limit = (limit << 12) | 0xFFFu;
+    memset(out, 0, sizeof(*out));
+    out->selector     = sel;
+    out->base         = (DWORD)e->BaseLow | ((DWORD)e->HighWord.Bytes.BaseMid << 16) |
+                        ((DWORD)e->HighWord.Bytes.BaseHi << 24);
+    out->limit        = limit;
+    out->type         = (e->HighWord.Bits.Type & 0xFu) | 1u;   /* accessed */
+    out->desc         = (e->HighWord.Bits.Type >> 4) & 1u;
+    out->dpl          = e->HighWord.Bits.Dpl;
+    out->present      = e->HighWord.Bits.Pres;
+    out->available    = e->HighWord.Bits.Sys;
+    out->operand_size = e->HighWord.Bits.Default_Big;
+    out->granularity  = e->HighWord.Bits.Granularity;
+    if (!vi_pm_seg_ok(out) || out->dpl < (sel & 3u) ||
+        out->dpl < (state._cs.selector & 3u))
+        return FALSE;
+    e->HighWord.Bits.Type |= 1;
+    return TRUE;
+}
+
+/* write a protected-mode DS/ES loaded by vi_pm_seg_load back to the VCPU */
+static void vi_set_seg_pm(WHV_REGISTER_NAME nm, segment_desc_t *s, const segment_desc_t *d)
+{
+    WHV_REGISTER_VALUE v;
+    *s = *d;
+    memset(&v, 0, sizeof(v));
+    segment_to_whv(s, &v.Segment);
+    if (FAILED(WHvSetVirtualProcessorRegisters(g_Partition, g_VpIndex, &nm, 1, &v)))
+        haxmvm_panic("WHvSetVirtualProcessorRegisters(VRAM interp PM seg) failed");
+}
+
 /* memory: 0 = not allowed, 1 = RAM, 2 = VRAM */
 static int vi_mem_kind(DWORD lin, int sz)
 {
     DWORD end = lin + (DWORD)sz - 1;
     if (end < 0xA0000u)
         return 1;
-    if (lin >= (DWORD)gvi_pc_low_regen && end <= (DWORD)gvi_pc_high_regen &&
-        lin >= 0xA0000u && end <= 0xBFFFFu)
-        return 2;
+    /* Extended memory a DPMI client (WPS) keeps its buffers and code in:
+     * plain RAM where NTVDM connected it (the host arena below VdmSize is
+     * committed, the guest-physical mapping points at the same bytes). */
+    if (lin >= 0x100000u && end >= lin && end < (DWORD)VdmSize) {
+        if ((lin >> 12) == vi_ram_page && (end >> 12) == vi_ram_page)
+            return 1;
+        if (sas_memory_type(lin) == VI_SAS_RAM && sas_memory_type(end) == VI_SAS_RAM) {
+            if ((lin >> 12) == (end >> 12)) vi_ram_page = lin >> 12;
+            return 1;
+        }
+        return 0;
+    }
+    if (lin >= 0xA0000u && end <= 0xBFFFFu &&
+        ((lin >= (DWORD)gvi_pc_low_regen && end <= (DWORD)gvi_pc_high_regen) ||
+         haxm_vram_is_trapped()))
+        return 2;   /* trapped: the exit path sends all of A0000-BFFFF here too */
     return 0;
 }
 static DWORD vi_rd(DWORD lin, int sz, int kind)
@@ -3075,13 +3255,26 @@ static ULONG vram_interp_run(void)
     USHORT ds_sel = state._ds.selector, es_sel = state._es.selector;
     USHORT cs_sel = state._cs.selector;
     int    seg_dirty = 0;               /* 1 = DS, 2 = ES, 4 = CS changed */
+    segment_desc_t pm_ds, pm_es;        /* PM: DS/ES loaded during the run */
     int    shadow = 0;                  /* STI: no interrupt before the next insn */
     USHORT sti_ip = 0;                  /* where that STI was, to undo it */
     DWORD  sti_if = 0;                  /* IF before it */
 
-    vi_ss_valid = FALSE;
+    vi_ss_valid  = FALSE;
+    vi_gdt_valid = FALSE;
+    vi_ram_page  = 0xFFFFFFFFu;         /* memory may have been (dis)connected */
     if (ef & 0x100u)                    /* TF: leave single-stepping alone */
         return 0;
+    if (ef & 0x20000u)                  /* V86: IOPL-sensitive, not real mode */
+        return 0;
+    vi_pm = hyperv_guest_in_pm();
+    vi_cs_limit = 0xFFFF;
+    if (vi_pm) {
+        if (!vi_pm_entry_ok())
+            return 0;
+        if (state._cs.limit < 0xFFFFu)
+            vi_cs_limit = (USHORT)state._cs.limit;
+    }
 
     while (n < VI_BUDGET) {
         USHORT ip0 = ip;
@@ -3091,7 +3284,10 @@ static ULONG vram_interp_run(void)
         DWORD  lin;
 
         shadow = 0;
-        if (!sh && (*pNtVDMState & VDM_INTERRUPT_PENDING)) {
+        /* Stop for a pending interrupt only when the guest can take it: with
+         * IF clear (inside an INT handler, e.g. spdos drawing from INT 10h)
+         * stopping just costs one VM exit per instruction until the STI. */
+        if (!sh && (ef & 0x200u) && (*pNtVDMState & VDM_INTERRUPT_PENDING)) {
 #if WHP_VRAM_INTERP_STATS
             vi_st_irq++;
 #endif
@@ -3099,7 +3295,10 @@ static ULONG vram_interp_run(void)
         }
         /* prefixes */
         for (;;) {
-            if (cs + ip >= 0xA0000u) goto stop_mem;
+            if (cs + ip >= 0xA0000u &&
+                (!vi_pm || vi_mem_kind(cs + ip, 16) != 1)) goto stop_mem;
+            if (vi_cs_limit != 0xFFFF && (ip > vi_cs_limit || vi_cs_limit - ip < 15u))
+                goto stop_op;               /* too close to a short PM CS limit */
             op = M[cs + ip];
             if (op == 0x26) { seg = es; ip++; continue; }
             if (op == 0x2E) { seg = cs; ip++; continue; }
@@ -3115,12 +3314,16 @@ static ULONG vram_interp_run(void)
 #define FETCH16()  (ip += 2, (USHORT)(M[cs + (USHORT)(ip - 2)] | (M[cs + (USHORT)(ip - 1)] << 8)))
         /* stack: SS:SP must be plain RAM, no wrap */
 #define STK_CHECK_PUSH()                                                       \
-        do { DWORD sb_ = vi_get_ss_base(); USHORT sp_ = (USHORT)(VI_R16(4) - 2); \
-             if (sb_ == 0xFFFFFFFF || sp_ == 0xFFFF || vi_mem_kind(sb_ + sp_, 2) != 1) goto stop_mem; } while (0)
+        do { DWORD sb_ = vi_get_stack_base(); USHORT sp_ = (USHORT)(VI_R16(4) - 2); \
+             if (sb_ == 0xFFFFFFFF) goto stop_mem;               \
+             if (sp_ == 0xFFFF || sp_ < vi_ss_lo || sp_ + 1u > vi_ss_hi ||        \
+                 vi_mem_kind(sb_ + sp_, 2) != 1) goto stop_mem; } while (0)
 #define STK_CHECK_POP(k)                                                       \
-        do { DWORD sb_ = vi_get_ss_base(); USHORT sp_ = (USHORT)(VI_R16(4) + 2 * (k)); \
-             if (sb_ == 0xFFFFFFFF || VI_R16(4) > (USHORT)(0xFFFE - 2 * (k)) || vi_mem_kind(sb_ + VI_R16(4), 2 * (k) + 2) != 1) goto stop_mem; \
-             (void)sp_; } while (0)
+        do { DWORD sb_ = vi_get_stack_base(); USHORT sp_ = (USHORT)(VI_R16(4) + 2 * (k)); \
+             if (sb_ == 0xFFFFFFFF) goto stop_mem;               \
+             if (VI_R16(4) > (USHORT)(0xFFFE - 2 * (k)) || VI_R16(4) < vi_ss_lo || \
+                 sp_ + 1u > vi_ss_hi ||                                           \
+                 vi_mem_kind(sb_ + VI_R16(4), 2 * (k) + 2) != 1) goto stop_mem; } while (0)
 #define PUSH16(v)  do { USHORT v_ = (USHORT)(v); VI_R16(4) = (USHORT)(VI_R16(4) - 2); \
                         *(USHORT *)((BYTE *)Start_of_M_area + vi_ss_base + VI_R16(4)) = v_; } while (0)
 #define POP16()    (VI_R16(4) = (USHORT)(VI_R16(4) + 2), \
@@ -3154,6 +3357,21 @@ static ULONG vram_interp_run(void)
                 if (off == 0xFFFFu) goto stop_mem;  /* no segment wrap */     \
             }                                                                  \
         } while (0)
+
+        /* Protected mode: segment loads and far transfers need descriptor
+         * tables -- leave them to the CPU; port I/O and CLI/STI only when
+         * CPL <= IOPL (otherwise they fault or are I/O-bitmap checked). */
+        if (vi_pm) {
+            switch (op) {
+            case 0x9A: case 0xEA: case 0xCA: case 0xCB:
+                goto stop_op;
+            case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+            case 0xEC: case 0xED: case 0xEE: case 0xEF:
+            case 0xFA: case 0xFB:
+                if (!vi_io_ok) goto stop_op;
+                break;
+            }
+        }
 
         {
             int    mod, mreg, rm, isreg, sz, kind = 0;
@@ -3296,12 +3514,13 @@ static ULONG vram_interp_run(void)
             case 0xC4: case 0xC5: {
                 USHORT off, sel;
                 MODRM_DECODE();
-                if (isreg || ea > 0xFFFFFu - 3 || !(kind = vi_mem_kind(ea, 4))) goto stop_mem;
+                if (isreg || (!vi_pm && ea > 0xFFFFFu - 3) || !(kind = vi_mem_kind(ea, 4))) goto stop_mem;
                 off = (USHORT)vi_rd(ea, 2, kind);
                 sel = (USHORT)vi_rd(ea + 2, 2, kind);
+                if (vi_pm && !vi_pm_seg_load(sel, (op == 0xC4) ? &pm_es : &pm_ds)) goto stop_op;
                 VI_R16(mreg) = off;
-                if (op == 0xC4) { es_sel = sel; es = (DWORD)sel << 4; seg_dirty |= 2; }
-                else            { ds_sel = sel; ds = (DWORD)sel << 4; seg_dirty |= 1; }
+                if (op == 0xC4) { es_sel = sel; es = vi_pm ? (DWORD)pm_es.base : (DWORD)sel << 4; seg_dirty |= 2; }
+                else            { ds_sel = sel; ds = vi_pm ? (DWORD)pm_ds.base : (DWORD)sel << 4; seg_dirty |= 1; }
                 break;
             }
 
@@ -3371,11 +3590,14 @@ static ULONG vram_interp_run(void)
             }
 
             /* ---- shifts / rotates ---- */
+            case 0xC0: case 0xC1:
             case 0xD0: case 0xD1: case 0xD2: case 0xD3: {
                 DWORD v; unsigned cnt;
                 sz = (op & 1) ? 2 : 1;
                 MODRM_DECODE();
-                cnt = (op <= 0xD1) ? 1 : *vi_r8p(1);
+                cnt = (op <= 0xC1) ? FETCH8()                 /* 186+: imm8 count */
+                    : (op <= 0xD1) ? 1 : *vi_r8p(1);
+                cnt &= 0x1F;                              /* 286+: count mod 32 */
                 if (!(cnt & 0x1F)) break;          /* count 0: no access, no flags */
                 if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
                 v = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
@@ -3513,12 +3735,50 @@ static ULONG vram_interp_run(void)
                 STK_CHECK_PUSH(); { USHORT v = VI_R16(op & 7); PUSH16(v); } break;
             case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
                 STK_CHECK_POP(0); { USHORT v = POP16(); VI_R16(op & 7) = v; } break;
+            case 0x68: case 0x6A: {                         /* PUSH imm16 / imm8 (186+) */
+                USHORT v = (op == 0x68) ? FETCH16() : (USHORT)(short)(signed char)FETCH8();
+                STK_CHECK_PUSH(); PUSH16(v); break;
+            }
+            case 0x60: {                                    /* PUSHA: AX CX DX BX SP BP SI DI */
+                USHORT sp0 = VI_R16(4); DWORD sb_ = vi_get_stack_base(); int k;
+                if (sb_ == 0xFFFFFFFF) goto stop_mem;
+                if (sp0 < 16u || (USHORT)(sp0 - 16) < vi_ss_lo || sp0 - 1u > vi_ss_hi ||
+                    vi_mem_kind(sb_ + (USHORT)(sp0 - 16), 16) != 1) goto stop_mem;
+                for (k = 0; k < 8; k++) PUSH16((k == 4) ? sp0 : VI_R16(k));
+                break;
+            }
+            case 0x61: {                                    /* POPA: DI SI BP (SP) BX DX CX AX */
+                int k;
+                STK_CHECK_POP(7);
+                for (k = 7; k >= 0; k--) { USHORT v = POP16(); if (k != 4) VI_R16(k) = v; }
+                break;
+            }
+            case 0x8F: {                                    /* POP r/m16 */
+                USHORT v;
+                STK_CHECK_POP(0);
+                v = *(const USHORT *)((const BYTE *)Start_of_M_area + vi_ss_base + VI_R16(4));
+                sz = 2;
+                MODRM_DECODE();
+                if (mreg != 0) goto stop_op;
+                if (!isreg && !(kind = vi_mem_kind(ea, 2))) goto stop_mem;
+                (void)POP16();
+                if (isreg) VI_R16(rm) = v; else vi_wr(ea, 2, v, kind);
+                break;
+            }
             case 0x06: STK_CHECK_PUSH(); PUSH16(es_sel); break;
             case 0x0E: STK_CHECK_PUSH(); PUSH16(cs_sel); break;
             case 0x16: STK_CHECK_PUSH(); PUSH16(vi_ss_sel); break;
             case 0x1E: STK_CHECK_PUSH(); PUSH16(ds_sel); break;
-            case 0x07: STK_CHECK_POP(0); es_sel = POP16(); es = (DWORD)es_sel << 4; seg_dirty |= 2; break;
-            case 0x1F: STK_CHECK_POP(0); ds_sel = POP16(); ds = (DWORD)ds_sel << 4; seg_dirty |= 1; break;
+            case 0x07: case 0x1F: {
+                USHORT sv;
+                STK_CHECK_POP(0);
+                sv = *(const USHORT *)((const BYTE *)Start_of_M_area + vi_ss_base + VI_R16(4));
+                if (vi_pm && !vi_pm_seg_load(sv, (op == 0x07) ? &pm_es : &pm_ds)) goto stop_op;
+                (void)POP16();
+                if (op == 0x07) { es_sel = sv; es = vi_pm ? (DWORD)pm_es.base : (DWORD)sv << 4; seg_dirty |= 2; }
+                else            { ds_sel = sv; ds = vi_pm ? (DWORD)pm_ds.base : (DWORD)sv << 4; seg_dirty |= 1; }
+                break;
+            }
 
             /* ---- segment register moves (ES/DS loads only) ---- */
             case 0x8C: {
@@ -3541,8 +3801,9 @@ static ULONG vram_interp_run(void)
                 if (mreg != 0 && mreg != 3) goto stop_op;
                 if (isreg) sv = VI_R16(rm);
                 else { if (!(kind = vi_mem_kind(ea, 2))) goto stop_mem; sv = (USHORT)vi_rd(ea, 2, kind); }
-                if (mreg == 0) { es_sel = sv; es = (DWORD)sv << 4; seg_dirty |= 2; }
-                else           { ds_sel = sv; ds = (DWORD)sv << 4; seg_dirty |= 1; }
+                if (vi_pm && !vi_pm_seg_load(sv, (mreg == 0) ? &pm_es : &pm_ds)) goto stop_op;
+                if (mreg == 0) { es_sel = sv; es = vi_pm ? (DWORD)pm_es.base : (DWORD)sv << 4; seg_dirty |= 2; }
+                else           { ds_sel = sv; ds = vi_pm ? (DWORD)pm_ds.base : (DWORD)sv << 4; seg_dirty |= 1; }
                 break;
             }
 
@@ -3635,8 +3896,13 @@ out:
         state._eip    = (state._eip & 0xFFFF0000u) | ip;
         state._eflags = ef;
         MARK(REG_GROUP_GPRS);
+        if (vi_pm) {
+            if (seg_dirty & 1) vi_set_seg_pm(WHvX64RegisterDs, &state._ds, &pm_ds);
+            if (seg_dirty & 2) vi_set_seg_pm(WHvX64RegisterEs, &state._es, &pm_es);
+        } else {
         if (seg_dirty & 1) vi_set_seg(WHvX64RegisterDs, &state._ds, ds_sel);
         if (seg_dirty & 2) vi_set_seg(WHvX64RegisterEs, &state._es, es_sel);
+        }
         if (seg_dirty & 4) vi_set_seg(WHvX64RegisterCs, &state._cs, cs_sel);
     }
 #if WHP_VRAM_INTERP_STATS
@@ -4600,9 +4866,9 @@ cpu_simulate(
                     g_vram_only_gprs_dirty = 1;
 #if WHP_VRAM_INTERP
                     /* keep going in-process through the guest's drawing
-                     * loop (real mode, trapped planar aperture only) */
-                    if (!exit.VpContext.ExecutionState.Cr0Pe &&
-                        haxm_vram_is_trapped() &&
+                     * loop (trapped aperture; real mode or 16-bit protected
+                     * mode, vram_interp_run checks the latter) */
+                    if (haxm_vram_is_trapped() &&
                         !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED) &&
                         !g_retf_on_next_exit) {
                         (void)vram_interp_run();
