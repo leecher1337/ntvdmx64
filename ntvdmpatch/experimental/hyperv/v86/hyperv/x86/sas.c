@@ -1027,11 +1027,64 @@ GLOBAL BOOL haxm_vram_take_latch_disarm(VOID)
     return r;
 }
 
+/* Recognise a Chinese-font TSR (spdos, WPS NT's display driver) by NAME, not
+ * by video state (see below why state heuristics are unsound): whenever the
+ * INT 10h vector changes, find the DOS memory block that owns the new handler
+ * and compare its MCB program name (bytes 8-15, DOS 4+) with the list.  The
+ * owning MCB is found by scanning back from the handler segment for a block
+ * header that is consistent: 'M'/'Z' signature, owner == itself + 1 (a
+ * program's own block) and a size that covers the handler.  The vector check
+ * is one 4-byte compare per call; the scan only runs when it changes. */
+static const char *const k_cvidc_tsr_names[] = { "SPDOS", 0 };
+
+static int cvidc_tsr_hooked_int10(void)
+{
+    static DWORD s_last_int10 = 0xFFFFFFFFu;
+    const BYTE  *M   = (const BYTE *)Start_of_M_area;
+    DWORD        vec = *(const DWORD *)(M + 0x10 * 4);
+    DWORD        seg = vec >> 16, mcb, stop;
+
+    if (vec == s_last_int10)
+        return 0;
+    s_last_int10 = vec;
+    if (seg < 0x70 || seg >= 0xA000)
+        return 0;                                  /* BIOS / DOS kernel / UMB-less ROM */
+    stop = (seg > 0x4000 + 0x60) ? seg - 0x4000 : 0x60;   /* look back up to 256K */
+    for (mcb = seg - 1; mcb >= stop; mcb--) {
+        const BYTE *p = M + mcb * 16;
+        DWORD owner = *(const USHORT *)(p + 1), size = *(const USHORT *)(p + 3);
+        char  name[9], msg[96];
+        int   i, k;
+
+        if ((p[0] != 'M' && p[0] != 'Z') || owner != mcb + 1 || mcb + 1 + size <= seg)
+            continue;
+        for (i = 0; i < 8; i++) {
+            char c = (char)p[8 + i];
+            if (!c) break;
+            name[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+        }
+        name[i] = 0;
+        _snprintf(msg, sizeof(msg), "VIDSTRAT: INT 10h -> %04lX:%04lX owned by \"%s\"\n",
+                  seg, vec & 0xFFFF, name);
+        msg[sizeof(msg) - 1] = 0;
+        OutputDebugStringA(msg);
+        for (k = 0; k_cvidc_tsr_names[k]; k++) {      /* prefix match */
+            const char *t = k_cvidc_tsr_names[k];
+            for (i = 0; t[i] && t[i] == name[i]; i++)
+                ;
+            if (!t[i])
+                return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 /* Enable full-CVIDC (strategy 3) for a planar-font TSR such as spdos/WPS.
  *
- * This is a MANUAL opt-in via the host environment variable NTVDM_CVIDC (set it
- * before launching the emulator, e.g. `set NTVDM_CVIDC=1`).  We deliberately do
- * NOT auto-detect from video state: spdos's planar-text render and the BIOS
+ * Switched on when a known planar-font TSR hooks INT 10h (cvidc_tsr_hooked_int10)
+ * or by the host environment variable NTVDM_CVIDC: =1 forces it on, =0 turns
+ * the detection off.  We deliberately do NOT auto-detect from video state: spdos's planar-text render and the BIOS
  * boot-time font load are indistinguishable in the live registers (both are
  * alpha_mode=0 / votes<2 / memory_map=0 / not-256 in a text mode), so any state
  * heuristic false-positives on every machine's boot font load and flips innocent
@@ -1047,20 +1100,24 @@ void video_strategy_autodetect(void)
     if (g_video_strategy != 1)
         return;                                    /* already switched */
 
-    if (s_cvidc_opt_in < 0) {
+    if (s_cvidc_opt_in < 0) {                      /* 0 = off, 1 = forced, 2 = detect */
         char buf[8];
         DWORD n = GetEnvironmentVariableA("NTVDM_CVIDC", buf, sizeof(buf));
-        s_cvidc_opt_in = (n > 0 && n < sizeof(buf) && buf[0] != '0') ? 1 : 0;
+        s_cvidc_opt_in = (n > 0 && n < sizeof(buf)) ? (buf[0] != '0') : 2;
     }
     if (!s_cvidc_opt_in)
-        return;                                    /* not opted in -- stay on strategy 1 */
+        return;                                    /* turned off -- stay on strategy 1 */
+    if (s_cvidc_opt_in == 2 && !cvidc_tsr_hooked_int10())
+        return;                                    /* no planar-font TSR (yet) */
 
     /* --- switch to full-CVIDC for the rest of this session --- */
     haxm_sync_vram();                              /* flush current flat screen -> CVIDC (no loss) */
     g_video_strategy = 3;                          /* future SAS_VIDEO connects use bDoUnmap */
     {
         extern void __stdcall OutputDebugStringA(const char *);
-        OutputDebugStringA("VIDSTRAT: NTVDM_CVIDC opt-in -> full-CVIDC (strategy 3)\n");
+        OutputDebugStringA(s_cvidc_opt_in == 1
+                           ? "VIDSTRAT: NTVDM_CVIDC=1 -> full-CVIDC (strategy 3)\n"
+                           : "VIDSTRAT: planar-font TSR detected -> full-CVIDC (strategy 3)\n");
     }
     if (s_vram_map_size) {                         /* trap the current SAS-video aperture now */
         uint64_t lo    = s_vram_map_lo;
