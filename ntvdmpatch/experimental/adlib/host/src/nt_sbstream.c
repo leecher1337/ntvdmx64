@@ -34,6 +34,11 @@
 *    Environment:
 *      NTVDM_SB_LEGACY=1     use the original NT engine instead
 *      NTVDM_SB_LEAD_MS=n    output lead in ms (default 40, 15..150)
+*      NTVDM_SB_IRQQUEUE=0   drop block-end IRQs that occur while the
+*                            previous one is unacknowledged (real SB)
+*      NTVDM_SB_EOIGAP_MS=n  hold a block-end IRQ until n ms after the
+*                            previous one's EOI (default: one block on
+*                            CCPU, 0 = off on HAXM/WHP)
 *
 ***************************************************************************/
 
@@ -151,13 +156,44 @@ static LONGLONG         SbsActiveQpc = 0;
 // occurs while the previous one is still unacknowledged. Games that mix one
 // block per IRQ (BLOOD) then never refill that block, and under emulation
 // their handlers can be slow enough for this to happen constantly. So we
-// queue such IRQs and deliver the next one as soon as 2xEh is read.
+// queue such IRQs and deliver the next one once the previous one is
+// finished: acknowledged via 2xEh AND its EOI seen (or, for a guest that
+// never sends a specific EOI for the line, SBS_REPLAY_NOEOI_MS after the
+// acknowledge). Replaying at the 2xEh read itself raised the next IRQ while
+// the guest was still inside its handler; DOOM under CCPU, whose handler
+// re-enables interrupts and is slow enough to keep the queue full, was
+// re-entered until DOS/4GW gave up mid-game. The replay is made by the
+// engine thread: the EOI hook runs with the ICA lock held, so it only sets
+// SbsEoiSeen (taking SbsIrqLock there would invert the lock order).
 //
+
+#define SBS_REPLAY_NOEOI_MS 20
 
 static CRITICAL_SECTION SbsIrqLock;
 static BOOL             SbsIrqPending = FALSE;
 static ULONG            SbsIrqBacklog = 0;
 static LONGLONG         SbsIrqQpc = 0;
+static LONGLONG         SbsAckQpc = 0;          // when the last IRQ was acknowledged
+static LONG volatile    SbsEoiSeen = 0;         // EOI on the SB line since the last raise
+static BOOL             SbsIrqQueue = TRUE;     // NTVDM_SB_IRQQUEUE=0: drop like a real SB
+
+//
+// Guest-paced delivery (NTVDM_SB_EOIGAP_MS). The block-end clock does not
+// care how fast the guest runs. Under CCPU, DOOM's DMX handler sends its EOI
+// and then still runs for milliseconds with interrupts enabled; a block end
+// falling into that window nests the handler, and with the handler slower
+// than a block this repeats until DOS/4GW dies with a stack fault (exception
+// 0Ch, EXT) mid-game. The legacy engine never did this because it raised
+// the next block-end IRQ only after the EOI of the previous one. With a gap
+// set, a block end is held back until the previous IRQ was acknowledged,
+// its EOI seen and the gap has passed since that EOI; it is deferred, not
+// dropped. Default: one block period on CCPU, off (0) on the hypervisor
+// back ends, whose handlers finish in microseconds.
+//
+#define SBS_EOIGAP_BLOCK    0xFFFFFFFF          // gap = one block period
+static ULONG            SbsEoiGapMs = 0;
+static BOOL             SbsEoiNoted = TRUE;     // SbsEoiQpc valid for the last IRQ
+static LONGLONG         SbsEoiQpc = 0;
 
 //
 // Statistics (NTVDM_SB_STATS=1), printed with OutputDebugStringA every 2 s.
@@ -246,6 +282,8 @@ SbsEnvUlong(
 // Must not be called with SbsLock held.
 //
 
+static BOOL SbsGuestReady(LONGLONG now);
+
 static VOID
 SbsRaiseIrq(
     VOID
@@ -257,7 +295,7 @@ SbsRaiseIrq(
     if (SbsIrqPending) {
         if (now - SbsIrqQpc < SbsMsToQpc(SBS_IRQ_STUCK_MS)) {
             StIrqSupp++;
-            if (SbsIrqBacklog < SBS_IRQ_BACKLOG) {
+            if (SbsIrqQueue && SbsIrqBacklog < SBS_IRQ_BACKLOG) {
                 SbsIrqBacklog++;
             }
             LeaveCriticalSection(&SbsIrqLock);
@@ -266,13 +304,100 @@ SbsRaiseIrq(
         StIrqStuck++;
         SbsIrqBacklog = 0;
         dprintf1(("SBS: IRQ not acknowledged for %d ms, re-raising", SBS_IRQ_STUCK_MS));
+    } else if (!SbsGuestReady(now)) {
+        // previous handler not finished: defer (SbsReplayIrq delivers it)
+        StIrqSupp++;
+        if (SbsIrqBacklog == 0 ||
+            (SbsIrqQueue && SbsIrqBacklog < SBS_IRQ_BACKLOG)) {
+            SbsIrqBacklog++;
+        }
+        LeaveCriticalSection(&SbsIrqLock);
+        return;
     }
     SbsIrqPending = TRUE;
     StIrq++;
     SbsIrqQpc = now;
     SbsInjQpc = 0;
+    InterlockedExchange((LONG *)&SbsEoiSeen, 0);
+    SbsEoiNoted = FALSE;
     ica_hw_interrupt(ICA_MASTER, SbInterrupt, 1);
     LeaveCriticalSection(&SbsIrqLock);
+}
+
+//
+// Pacing gate, SbsIrqLock held: TRUE if a new block-end IRQ may be raised.
+//
+
+static BOOL
+SbsGuestReady(
+    LONGLONG now
+    )
+{
+    LONGLONG gap;
+
+    if (SbsEoiGapMs == 0) {
+        return TRUE;
+    }
+    if (SbsEoiSeen && !SbsEoiNoted) {
+        SbsEoiQpc = now;            // EOI hook wakes us, so this is <= 1 ms late
+        SbsEoiNoted = TRUE;
+    }
+    if (!SbsEoiNoted) {
+        // no EOI yet: fall back to the acknowledge for guests without one
+        return now - SbsAckQpc >= SbsMsToQpc(SBS_REPLAY_NOEOI_MS);
+    }
+    if (SbsEoiGapMs == SBS_EOIGAP_BLOCK) {
+        gap = (LONGLONG)SbsBlockLen * SbsQpf.QuadPart / (SbsRate ? SbsRate : 11025);
+    } else {
+        gap = SbsMsToQpc(SbsEoiGapMs);
+    }
+    return now - SbsEoiQpc >= gap;
+}
+
+//
+// Deliver the next queued block-end IRQ once the previous one is finished.
+// Engine thread only. Must not be called with SbsLock held.
+//
+
+static VOID
+SbsReplayIrq(
+    LONGLONG now
+    )
+{
+    EnterCriticalSection(&SbsIrqLock);
+    if (!SbsIrqPending && SbsIrqBacklog != 0 &&
+        (SbsEoiGapMs != 0 ? SbsGuestReady(now) :
+         (SbsEoiSeen || now - SbsAckQpc >= SbsMsToQpc(SBS_REPLAY_NOEOI_MS)))) {
+        SbsIrqBacklog--;
+        SbsIrqPending = TRUE;
+        SbsIrqQpc = now;
+        SbsInjQpc = 0;
+        StReplay++;
+        InterlockedExchange((LONG *)&SbsEoiSeen, 0);
+        SbsEoiNoted = FALSE;
+        ica_hw_interrupt(ICA_MASTER, SbInterrupt, 1);
+    }
+    LeaveCriticalSection(&SbsIrqLock);
+}
+
+//
+// EOI hook on the SB line. Runs on the CPU thread with the ICA lock held:
+// only record the EOI and wake the engine thread.
+//
+
+static VOID
+SbsEoiHook(
+    int IrqLine,
+    int CallCount
+    )
+{
+    UNREFERENCED_PARAMETER(IrqLine);
+    UNREFERENCED_PARAMETER(CallCount);
+
+    InterlockedExchange((LONG *)&SbsEoiSeen, 1);
+    if (SbsWake != NULL) {
+        SetEvent(SbsWake);
+    }
 }
 
 /*****************************************************************************
@@ -615,10 +740,12 @@ SbsTick(
     LONG out;
     BYTE b;
 
+    now = SbsNow();
+    SbsReplayIrq(now);
+
     EnterCriticalSection(&SbsLock);
 
     target = SbsDevPos();
-    now = SbsNow();
     if (SbsStats) {
         ULONG us;
         if (SbsLastTickQpc != 0) {
@@ -809,6 +936,12 @@ SbStreamEnabled(
     }
 
     SbsStats = SbsEnvUlong("NTVDM_SB_STATS", 0) != 0;
+    SbsIrqQueue = SbsEnvUlong("NTVDM_SB_IRQQUEUE", 1) != 0;
+#ifdef CCPU
+    SbsEoiGapMs = SbsEnvUlong("NTVDM_SB_EOIGAP_MS", SBS_EOIGAP_BLOCK);
+#else
+    SbsEoiGapMs = SbsEnvUlong("NTVDM_SB_EOIGAP_MS", 0);
+#endif
     lead = SbsEnvUlong("NTVDM_SB_LEAD_MS", SBS_DEF_LEAD_MS);
     if (lead < 15) {
         lead = 15;
@@ -847,6 +980,9 @@ SbStreamEnabled(
     }
     SetThreadPriority(SbsThread, THREAD_PRIORITY_TIME_CRITICAL);
     ResumeThread(SbsThread);
+
+    // The legacy engine's AutoInitEoiHook is never registered in this mode.
+    RegisterEOIHook(SbInterrupt, SbsEoiHook);
 
     SbsOn = TRUE;
     return TRUE;
@@ -961,6 +1097,8 @@ SbStreamReset(
     EnterCriticalSection(&SbsIrqLock);
     SbsIrqPending = FALSE;
     SbsIrqBacklog = 0;
+    SbsEoiNoted = TRUE;         // nothing outstanding: the next IRQ may go
+    SbsEoiQpc = 0;
     LeaveCriticalSection(&SbsIrqLock);
 }
 
@@ -1033,17 +1171,13 @@ SbStreamAckIrq(
                 StNoInj++;
             }
         }
+        SbsAckQpc = now;
         if (SbsIrqBacklog != 0) {
             //
-            // Deliver the next queued block-end IRQ. It is taken after the
-            // guest's EOI/IRET of the current one.
+            // The next queued block-end IRQ follows once the guest has
+            // also sent the EOI for this one (SbsReplayIrq).
             //
-            SbsIrqBacklog--;
-            SbsIrqPending = TRUE;
-            SbsIrqQpc = now;
-            SbsInjQpc = 0;
-            StReplay++;
-            ica_hw_interrupt(ICA_MASTER, SbInterrupt, 1);
+            SetEvent(SbsWake);
         }
     }
     LeaveCriticalSection(&SbsIrqLock);
@@ -1112,6 +1246,7 @@ SbStreamTerminate(
         return;
     }
     SbsOn = FALSE;
+    RemoveEOIHook(SbInterrupt, SbsEoiHook);
     SbsExit = TRUE;
     SetEvent(SbsWake);
     if (WaitForSingleObject(SbsThread, 500) == WAIT_OBJECT_0) {
