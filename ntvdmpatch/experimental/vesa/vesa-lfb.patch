@@ -200,6 +200,35 @@
 ---
 >         cmos[CMOS_U_M_S_LO] = (half_word)((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 10);
 >         cmos[CMOS_U_M_S_HI] = (half_word)((sys_addr) (sas_ram_size() - PC_MEM_SIZE) >> 18);
+--- NT4\private\mvdm\softpc.new\base\video\ega_prts.c
++++ nt\private\mvdm\softpc.new\base\video\ega_prts.c
+1973a1974,1983
+> /*
+>  * Back ends that let the guest write a flat copy of the A0000 window
+>  * (HAXM/WHP, hyperv/x86/sas.c and haxm/x86/sas.c) need to know when the
+>  * window moves to another bank: the copy must be flushed to the old bank
+>  * first and reloaded from the new one afterwards.  Called with after=0
+>  * before and after=1 after the plane pointers change; chain4 says whether
+>  * the window is a linear 256-colour one.  NULL on CCPU.
+>  */
+> GLOBAL void (*host_vram_bank_hook)(int after, int chain4) = 0;
+> 
+1977a1988
+>     int bank_moved, chain4 = 0;
+1999a2011,2019
+>         #ifdef V7VGA
+>     chain4 = get_seq_chain4_mode() && get_chain4_mode();
+>         #endif
+>     bank_moved = host_vram_bank_hook != 0 &&
+>                  (getVideorplane() != EGA_planes + roffs ||
+>                   getVideowplane() != EGA_planes + woffs);
+>     if (bank_moved)
+>         (*host_vram_bank_hook)(0, chain4);
+> 
+2004a2025,2027
+> 
+>     if (bank_moved)
+>         (*host_vram_bank_hook)(1, chain4);
 --- NT4\private\mvdm\softpc.new\base\video\gfx_updt.c
 +++ nt\private\mvdm\softpc.new\base\video\gfx_updt.c
 90a91,93
@@ -802,15 +831,44 @@
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
 71a72
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-851a853,873
-> 		if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS)
-> 		{
-> 			s_vram_last_blit = now;
-> 			SP_BLIT();
-> 		}
-> 		return;
-> 	}
+619a621,656
 > 
+> /* A banked SVGA window (VESA/V7 256-colour, e.g. GVFM) moved to another
+>  * bank (ega_prts.c set_banking -> host_vram_bank_hook).  The guest reads and
+>  * writes the flat A0000 copy, and the sync forwards only bytes that differ
+>  * from the shadow.  Left alone, the copy kept the previous bank's pixels:
+>  * guest reads (cursor save-under, window restores) got the wrong bank, and
+>  * a write of a value equal to the stale byte never reached CVIDC -- holes
+>  * and garbage, while NTVDM_CVIDC=1 (every access through CVIDC) was fine.
+>  * So flush pending writes to the old bank before the switch and reload copy
+>  * and shadow from the new bank after it.  Trapped apertures go through
+>  * CVIDC already; per-plane (self-heal) and planar windows are not a linear
+>  * copy of one bank, so they are left alone. */
+> extern void (*host_vram_bank_hook)(int after, int chain4);
+> extern int g_video_strategy;
+> GLOBAL VOID haxm_sync_vram(VOID);
+> 
+> static void vram_bank_hook(int after, int chain4)
+> {
+>     DWORD vram_size;
+> 
+>     if (g_video_strategy != 1 || s_vram_map_size == 0 || vram_is_trapped())
+>         return;
+>     if (!after) {
+>         haxm_sync_vram();
+>         return;
+>     }
+>     if (!chain4 || getModeType() == TEXT || getVramPerPlane() ||
+>         gvi_pc_high_regen < gvi_pc_low_regen)
+>         return;
+>     vram_size = gvi_pc_high_regen - gvi_pc_low_regen + 1;
+>     if (vram_size > 0x10000) vram_size = 0x10000;
+>     (*read_pointers.str_read)((IU8 *)getPtrToPhysAddrByte(gvi_pc_low_regen),
+>                               (ULONG)gvi_pc_low_regen, vram_size);
+>     memcpy((PBYTE)haxm_videocmp_copy,
+>            getPtrToPhysAddrByte(gvi_pc_low_regen), vram_size);
+> }
+859a897,917
 > 	/* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
 > 	 * this aperture: the guest writes its pixels to plain RAM with no VM exit,
 > 	 * so the shadow scan below cannot see them and any_changed would stay
@@ -824,19 +882,21 @@
 > 	if (host_lfb_active())
 > 	{
 > 		DWORD now = GetTickCount();
+> 		if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS)
+> 		{
+> 			s_vram_last_blit = now;
+> 			SP_BLIT();
+> 		}
+> 		return;
+> 	}
+> 
+1240a1299
+> 	host_vram_bank_hook = vram_bank_hook;
 --- NT4\private\mvdm\v86\hyperv\x86\sas.c
 +++ nt\private\mvdm\v86\hyperv\x86\sas.c
 46a47
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-769a771,789
->         DWORD now = GetTickCount();
->         if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS) {
->             s_vram_last_blit = now;
->             host_graphics_tick();
->         }
->         return;
->     }
-> 
+777a779,797
 >     /* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
 >      * this aperture: the guest writes its pixels to plain RAM with no VM exit,
 >      * so the shadow scan below cannot see them and any_changed would stay
@@ -848,3 +908,50 @@
 >      * limit.  Mirrors the trapped-aperture path above.
 >      */
 >     if (host_lfb_active()) {
+>         DWORD now = GetTickCount();
+>         if ((now - s_vram_last_blit) >= VRAM_BLIT_INTERVAL_MS) {
+>             s_vram_last_blit = now;
+>             host_graphics_tick();
+>         }
+>         return;
+>     }
+> 
+904a925,960
+> 
+> /* A banked SVGA window (VESA/V7 256-colour, e.g. GVFM) moved to another
+>  * bank (ega_prts.c set_banking -> host_vram_bank_hook).  The guest reads and
+>  * writes the flat A0000 copy, and the sync forwards only bytes that differ
+>  * from the shadow.  Left alone, the copy kept the previous bank's pixels:
+>  * guest reads (cursor save-under, window restores) got the wrong bank, and
+>  * a write of a value equal to the stale byte never reached CVIDC -- holes
+>  * and garbage, while NTVDM_CVIDC=1 (every access through CVIDC) was fine.
+>  * So flush pending writes to the old bank before the switch and reload copy
+>  * and shadow from the new bank after it.  Trapped apertures go through
+>  * CVIDC already; per-plane (self-heal) and planar windows are not a linear
+>  * copy of one bank, so they are left alone. */
+> extern void (*host_vram_bank_hook)(int after, int chain4);
+> extern int g_video_strategy;
+> GLOBAL VOID haxm_sync_vram(VOID);
+> 
+> static void vram_bank_hook(int after, int chain4)
+> {
+>     DWORD vram_size;
+> 
+>     if (g_video_strategy != 1 || s_vram_map_size == 0 || vram_is_trapped())
+>         return;
+>     if (!after) {
+>         haxm_sync_vram();
+>         return;
+>     }
+>     if (!chain4 || getModeType() == TEXT || getVramPerPlane() ||
+>         gvi_pc_high_regen < gvi_pc_low_regen)
+>         return;
+>     vram_size = gvi_pc_high_regen - gvi_pc_low_regen + 1;
+>     if (vram_size > 0x10000) vram_size = 0x10000;
+>     (*read_pointers.str_read)((IU8 *)getPtrToPhysAddrByte(gvi_pc_low_regen),
+>                               (ULONG)gvi_pc_low_regen, vram_size);
+>     memcpy((PBYTE)haxm_videocmp_copy,
+>            getPtrToPhysAddrByte(gvi_pc_low_regen), vram_size);
+> }
+1307a1364
+> 	host_vram_bank_hook = vram_bank_hook;
