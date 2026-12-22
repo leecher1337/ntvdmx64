@@ -3767,6 +3767,8 @@ static void handle_memory_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
  *  falls back to the normal full-marshalling path.  Eligibility wrt pending
  *  IRQs / tracing / TF-recovery is checked by the caller. */
 #if WHP_ADLIB_DELAY_COLLAPSE
+extern BOOL SbIsFmStatusPort(WORD port);   /* nt_sb.c: SB card-address FM status port */
+
 /* Read port `port` once more through the normal device path; returns the byte. */
 static BYTE hyperv_adlib_reread(unsigned port)
 {
@@ -3960,7 +3962,8 @@ static int hyperv_io_fastpath(const WHV_RUN_VP_EXIT_CONTEXT *exit)
 #if WHP_ADLIB_DELAY_COLLAPSE
     /* AdLib status read: finish a recognised delay sequence in one exit. */
     if (!io->AccessInfo.IsWrite && size == 1 && adv == 1 &&
-        (io->PortNumber == 0x388 || io->PortNumber == 0x38A) &&
+        (io->PortNumber == 0x388 || io->PortNumber == 0x38A ||
+         SbIsFmStatusPort((WORD)io->PortNumber)) &&
         hyperv_adlib_delay_collapse(exit, io->PortNumber, (BYTE)new_rax))
         return 1;
 #endif

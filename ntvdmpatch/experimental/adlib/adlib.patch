@@ -40,25 +40,27 @@
 > TIMEGETTIMEPROC          timeGetTimeProc;
 > 
 > 
-57a63,67
+57a63,69
 > extern ULONG  SbCardType;       // BLASTER Tx (nt_sbstream.c): 6 = SB16
 > extern USHORT SbHdmaChannel;    // BLASTER Hx, 0xFFFF = none
 > VOID SbStreamAckIrq16(VOID);
 > VOID SbStreamRearm(VOID);
 > static BOOL bPort2xF = FALSE;   // SB16 16-bit IRQ acknowledge port hooked
-260a271,274
+> static BOOL bPort38A = FALSE;   // OPL3 second register bank at 38Ah/38Bh hooked
+> static BOOL bPort2x0 = FALSE;   // SB Pro / SB16 FM ports 2x0h-2x3h hooked
+260a273,276
 >     timeKillEventProc = (TIMEKILLEVENTPROC) GetProcAddress(hWinmm, "timeKillEvent");
 >     timeSetEventProc = (TIMESETEVENTPROC) GetProcAddress(hWinmm, "timeSetEvent");
 >     timeGetTimeProc = (TIMEGETTIMEPROC) GetProcAddress(hWinmm, "timeGetTime");
 > 
-269c283,284
+269c285,286
 <         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc) {
 ---
 >         MidiPrepareHeaderProc && MidiUnprepareHeaderProc && GetMidiVolumeProc &&
 > 		timeKillEventProc && timeSetEventProc && timeGetTimeProc) {
-329a345
+329a347
 >     SbStreamRearm();            // DSP engine restarts with the next DSP reset
-518a535,541
+518a537,562
 >     // SB16 16-bit IRQ acknowledge (2xFh). Optional: reads return FFh
 >     // unless the card is an SB16.
 >     //
@@ -66,12 +68,84 @@
 >     bPort2xF = ConnectPorts(BasePort + 0xF, BasePort + 0xF);
 > 
 >     //
-554a578,581
+>     // OPL3 second register bank at its AdLib-compatible address.  The FM
+>     // emulator is an OPL3 and the SB16 / SB Pro 2 always have one, so their
+>     // music drivers address the bank at 38Ah/38Bh as well as at 2x2h/2x3h.
+>     // Optional like 2xFh: OPL2-only software never touches it.
+>     //
+> 
+>     bPort38A = ConnectPorts(0x38A, 0x38B);
+> 
+>     //
+>     // SB Pro / SB16 FM chip at 2x0h-2x3h (2x0h/2x1h first register bank,
+>     // 2x2h/2x3h second).  Drivers that select "Sound Blaster" music (BLOOD
+>     // SETUP) address it here rather than at 388h.  Hooked whatever the card
+>     // type, which may change with a later BLASTER; SbNoFmAt2x0() keeps the
+>     // ports empty for the models without FM there.  Optional like 2xFh.
+>     //
+> 
+>     bPort2x0 = ConnectPorts(BasePort + 0x0, BasePort + 0x3);
+> 
+>     //
+554a599,602
 >     if (bPort2xF) {
 >         DisconnectPorts(BasePort + 0xF, BasePort + 0xF);
 >         bPort2xF = FALSE;
 >     }
-634a662,670
+555a604,611
+>     if (bPort38A) {
+>         DisconnectPorts(0x38A, 0x38B);
+>         bPort38A = FALSE;
+>     }
+>     if (bPort2x0) {
+>         DisconnectPorts(BasePort + 0x0, BasePort + 0x3);
+>         bPort2x0 = FALSE;
+>     }
+560a617,654
+> //
+> // TRUE for a port in 2x0h-2x3h on a model without FM there: the SB 1.x
+> // (BLASTER T1) and SB 2.0 (T3) have their FM chip at 2x8h/2x9h and 388h
+> // only.
+> //
+> 
+> static BOOL
+> SbNoFmAt2x0(
+>     WORD port
+>     )
+> {
+>     return (WORD)(port - BasePort) <= 0x3 &&
+>            (SbCardType == 1 || SbCardType == 3);
+> }
+> 
+> //
+> // TRUE for the Sound Blaster's own FM status ports (2x8h, and 2x0h/2x2h
+> // where the model has FM there).  The WHP/HAXM monitors collapse status-read
+> // delay loops on these as on 388h/38Ah; without that a driver using the card
+> // address (BLOOD "Sound Blaster" music) pays a VM exit per delay read and its
+> // music slows down.
+> //
+> 
+> BOOL
+> SbIsFmStatusPort(
+>     WORD port
+>     )
+> {
+>     if (BasePort == 0) {
+>         return FALSE;
+>     }
+>     if (port == BasePort + 0x8) {
+>         return TRUE;
+>     }
+>     return bPort2x0 && (port == BasePort || port == BasePort + 0x2) &&
+>            !SbNoFmAt2x0(port);
+> }
+> 
+592a687,690
+>     if (SbNoFmAt2x0(port)) {
+>         return;
+>     }
+> 
+634a733,741
 >     case 0xF:
 >         //
 >         // SB16: reading 2xFh acknowledges the 16-bit DMA interrupt.
@@ -81,37 +155,42 @@
 > 
 > 	case 0x0:
 > 	case 0x2:
-668a705
+668a776
 > 	case ADLIB_STATUS_PORT+2:
-736a774
+700a809,812
+>     if (SbNoFmAt2x0(port)) {
+>         return;
+>     }
+> 
+736a849
 > 	case 0x0:
-740a779,781
+740a854,856
 > 	case 0x02:
 >         port = ADLIB_REGISTER_SELECT_PORT+2;
 >         break;
-741a783,784
+741a858,859
 > 	case 0x1:
 > 	case 0x3:
-833a877,881
+833a952,956
 > 	case ADLIB_REGISTER_SELECT_PORT+2:
 >         DisplaySbMode(DISPLAY_ADLIB);
 >         FMRegisterSelectWord(data);
 >         break;
 > 
-834a883
+834a958
 > 	case ADLIB_DATA_PORT+2:
-895c944
+895c1019
 <     USHORT tmp;
 ---
 >     unsigned int tmp;               // sscanf %x/%u store an int
-896a946,947
+896a1021,1022
 >     ULONG cardType = 3;             // no Tx: SB 2.0
 >     USHORT hdma = 0xFFFF;           // no Hx: no 16-bit channel
-922c973
+922c1048
 <                 basePort = tmp;
 ---
 >                 basePort = (WORD)tmp;
-927,928c978,982
+927,928c1053,1057
 <             if (sscanf(&Buffer[++i], "%x", &tmp) == 1) {
 <                 SbDmaChannel = tmp;
 ---
@@ -120,13 +199,13 @@
 >             //
 >             if (sscanf(&Buffer[++i], "%u", &tmp) == 1) {
 >                 SbDmaChannel = (USHORT)tmp;
-933,934c987,988
+933,934c1062,1063
 <             if (sscanf(&Buffer[++i], "%x", &tmp) == 1) {
 <                 SbInterrupt = tmp;
 ---
 >             if (sscanf(&Buffer[++i], "%u", &tmp) == 1) {
 >                 SbInterrupt = (USHORT)tmp;
-940c994,1006
+940c1069,1081
 <                 mpuBasePort = tmp;
 ---
 >                 mpuBasePort = (WORD)tmp;
@@ -142,7 +221,7 @@
 >         case 't':
 >             if (sscanf(&Buffer[++i], "%u", &tmp) == 1) {
 >                 cardType = tmp;
-956,957c1022,1025
+956,957c1097,1100
 <     dprintf2(("Base %x, DMA %x, INT %x, MPU %x",
 <                basePort, SbDmaChannel, SbInterrupt, mpuBasePort));
 ---

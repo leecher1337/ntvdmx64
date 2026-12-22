@@ -782,6 +782,8 @@ Return Value:
  *
  * Code is peeked at Start_of_M_area + CS.base + IP (paging off only).  Anything
  * else returns without touching the guest state. */
+extern BOOL SbIsFmStatusPort(WORD port);   /* nt_sb.c: SB card-address FM status port */
+
 static void haxm_adlib_delay_collapse(void)
 {
     DWORD  bytes;
@@ -1887,7 +1889,8 @@ Return Value:
 #if HAXM_ADLIB_DELAY_COLLAPSE
             if (!(tunnel->io._flags & 1) && tunnel->io._size == 1 &&
                 tunnel->io._direction == HAX_EXIT_IO_IN &&
-                (tunnel->io._port == 0x388 || tunnel->io._port == 0x38A))
+                (tunnel->io._port == 0x388 || tunnel->io._port == 0x38A ||
+                 SbIsFmStatusPort((WORD)tunnel->io._port)))
                 haxm_adlib_delay_collapse();
 #endif
             continue;
