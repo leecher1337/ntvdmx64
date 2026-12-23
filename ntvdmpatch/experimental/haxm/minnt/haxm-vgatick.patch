@@ -382,8 +382,11 @@
 > #endif  //NEC_98
 > }
 > 
-2444c2489,2507
+2444,2447c2489,2513
 < #ifdef NTVDM
+< #define IPSTAT1_STATE_0    	(25)
+< #define IPSTAT1_STATE_1     	(IPSTAT1_STATE_0 + 75)
+< #define IPSTAT1_STATE_2     	(IPSTAT1_STATE_1 + 25)
 ---
 > #if defined(NTVDM) && defined(HAXM)
 > /* HAXM/WHP: realistic blanking.  The stock waveform below keeps "display
@@ -394,35 +397,83 @@
 >  * ~60% of wall time in "wait for display active" (before each VESA page flip,
 >  * up to 6 ms) and "wait for one horizontal retrace" (before each palette write,
 >  * 200-300 us) loops.  Keep the cycle length and the 1 ms vertical retrace
->  * (bit 3 -> frame pacing unchanged) but shorten vertical blanking to 0.5 ms
->  * either side of it, and in active display flip bit 0 on every read (see
->  * IPSTAT1_FAST_DE below) so an hsync wait completes in two reads. */
-> #define IPSTAT1_FAST_DE		1
-> #define IPSTAT1_STATE_0    	(5)
-> #define IPSTAT1_STATE_1     	(IPSTAT1_STATE_0 + 115)
-> #define IPSTAT1_STATE_2     	(IPSTAT1_STATE_1 + 5)
+>  * (bit 3) but shorten vertical blanking either side of it, and in active
+>  * display pace bit 0 by real scan lines (see vga_ipstat1_inb) so an hsync
+>  * wait completes within one line.
+>  * The frame is laid out like a real 70 Hz VGA: 400 lines (12.7 ms) of active
+>  * display, 14.2 ms in all.  Programs that count scan lines from the vertical
+>  * retrace (Tubular Worlds) must find the 400 lines in one frame. */
+> #define IPSTAT1_STATE_0    	(2)
+> #define IPSTAT1_STATE_1     	(IPSTAT1_STATE_0 + 127)
+> #define IPSTAT1_STATE_2     	(IPSTAT1_STATE_1 + 3)
 > #define IPSTAT1_STATE_3     	(IPSTAT1_STATE_2 + 10)
 > #define IPSTAT1_CYCLE_TIME  	IPSTAT1_STATE_3
 > #elif defined(NTVDM)
-2462a2526,2529
+> /* CCPU: same 70 Hz layout as above (400 active lines, 14.2 ms). */
+> #define IPSTAT1_STATE_0    	(2)
+> #define IPSTAT1_STATE_1     	(IPSTAT1_STATE_0 + 127)
+> #define IPSTAT1_STATE_2     	(IPSTAT1_STATE_1 + 3)
+2462a2529,2532
 >    SAVED ULONG LastReadTime=0;     /* previous 3DAh read (100 us units) */
 >    SAVED ULONG VsSeenCycle=0;      /* cycle in which VS=1 was reported */
 >    SAVED ULONG VsOverCycle=0;      /* cycle whose retrace has been used up */
 >    ULONG ReadGap;
-2519a2587,2588
+2519a2590,2591
 >    ReadGap = CurrTime - LastReadTime;
 >    LastReadTime = CurrTime;
-2542a2612,2618
-> #ifdef IPSTAT1_FAST_DE
->        {   /* horizontal retrace: alternate on every read */
->            SAVED int hs_flip = 0;
->            hs_flip ^= 1;
->            *value |= (half_word)hs_flip;
+2521,2522c2593,2597
+<         /*  If app hasn't checked the status for a long time (for at least
+<          *  one Display Refresh Cycle). start the app at end of state 0.
+---
+>         /*  Keep the raster running continuously like real hardware: after
+>          *  a long gap continue in phase instead of restarting the frame at
+>          *  the read.  A game that waits for the retrace once per frame
+>          *  from a timer IRQ it set up to fire just before it (Tubular
+>          *  Worlds) otherwise always waits almost a whole frame.
+2524,2526c2599,2602
+<    if (cycles > IPSTAT1_CYCLE_TIME) {
+<        RefreshStartTime = CurrTime;
+<        cycles = 0;
+---
+>    if (cycles >= IPSTAT1_CYCLE_TIME) {
+>        ULONG ncyc = cycles / IPSTAT1_CYCLE_TIME;
+>        RefreshStartTime += ncyc * IPSTAT1_CYCLE_TIME;
+>        cycles -= ncyc * IPSTAT1_CYCLE_TIME;
+2543,2544c2619,2648
+<        if (((cycles - IPSTAT1_STATE_0) % 3) == 0)
+<            *value |= 0x01;
+---
+>        {   /* Horizontal retrace, paced by real scan lines (31.78 us at
+>             * 70 Hz): after a 1 the next read is always 0 (end of hsync), a 0
+>             * is followed by a 1 only once a new scan line has started since
+>             * the previous 1.  A fast reader (CCPU, cheap VM exits) sees one
+>             * hsync per real line, so a program that times N lines measures
+>             * the real duration -- Tubular Worlds calibrates its retrace
+>             * timer that way and ran at a fraction of the frame rate when
+>             * the bit flipped on every read or on a 100 us grid.  A slow
+>             * reader still sees the bit alternate, so an hsync wait never
+>             * takes more than one line or two reads. */
+>            SAVED LONGLONG hs_tpl100 = 0;   /* QPC ticks per line * 100 */
+>            SAVED LONGLONG hs_last_line = -1;
+>            SAVED int hs_bit = 0;
+>            LARGE_INTEGER hs_li;
+>            LONGLONG hs_line;
+>            if (hs_tpl100 == 0) {
+>                QueryPerformanceFrequency(&hs_li);
+>                hs_tpl100 = hs_li.QuadPart * 3178 / 1000000;
+>                if (hs_tpl100 <= 0) hs_tpl100 = 1;
+>            }
+>            QueryPerformanceCounter(&hs_li);
+>            hs_line = hs_li.QuadPart * 100 / hs_tpl100;
+>            if (hs_bit)
+>                hs_bit = 0;
+>            else if (hs_line != hs_last_line) {
+>                hs_bit = 1;
+>                hs_last_line = hs_line;
+>            }
+>            *value |= (half_word)hs_bit;
 >        }
-> #else
-2544a2621
-> #endif
-2554,2555c2631,2650
+2554,2555c2658,2677
 <        *value = 0x0d;
 <        input_status_register_zero.as_bfld.crt_interrupt = 1;   /* = VS */
 ---

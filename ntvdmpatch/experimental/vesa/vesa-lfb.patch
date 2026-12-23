@@ -235,7 +235,39 @@
 > #ifdef V7VGA
 > #include "vesa.h"
 > #endif /* V7VGA */
-3822a3826,3842
+290a294,298
+> /* Set while vga_split_graph_update paints the part below the line-compare
+>    split, so the 256-colour renderers can drop the pel panning there
+>    (vga_get_pel_shift_256). */
+> GLOBAL int      vga_paint_split_area = 0;
+> 
+2022a2031,2036
+>                 /* current_paint_alignment: the low 2 bits of the line
+>                  * start address that the >>2 video_copy index dropped (see
+>                  * its declaration), as in paint_records.  In unchained
+>                  * 256-colour mode one address is 4 pixels, so without it an
+>                  * incremental paint landed up to 12 pixels left of the full
+>                  * repaint while the start address was not a multiple of 4. */
+2024c2038
+<                         (*paint_screen)((dirty_vc_offset<<2) + dirty_frig + cur_start,
+---
+>                         (*paint_screen)((dirty_vc_offset<<2) + current_paint_alignment + dirty_frig + cur_start,
+2101a2116
+>                                 current_paint_alignment = (get_screen_start() + start_line*opl) & 3;
+2102a2118
+>                                 current_paint_alignment = 0;
+2160a2177
+>                         vga_paint_split_area = 1;
+2161a2179
+>                         vga_paint_split_area = 0;
+2171a2190
+>                 current_paint_alignment = get_screen_start() & 3;
+2172a2192,2193
+>                 current_paint_alignment = 0;
+>                 vga_paint_split_area = 1;
+2173a2195
+>                 vga_paint_split_area = 0;
+3822a3845,3861
 > #ifdef V7VGA
 >         /*
 >          * set_framebuffer_vesa_mode() already installed vesa_update(), the
@@ -273,7 +305,37 @@
 > #include	"vesa.h"
 > #endif /* V7VGA */
 > 
-1667a1672,1702
+412a417,435
+> #ifdef NTVDM
+> /*
+>  * Smooth scrollers write the display start address before waiting for the
+>  * vertical retrace and the horizontal pel panning right after it; on the real
+>  * card both change together.  We apply each write at once, so a screen update
+>  * in between painted the new start address with the old panning, up to 3 (8)
+>  * pixels off (Tubular Worlds shaking left and right).  After a start address
+>  * change, hold screen updates back until the panning is written or the next
+>  * vertical retrace is over (vga_display_paint_held, nt_graph.c).
+>  * (Latching both registers until the retrace instead showed Keen 4 drawing
+>  * into the page it had just flipped away from: its retrace wait gives up
+>  * early when the timer count jumps.)
+>  */
+> IMPORT ULONG GetPerfCounter IPT0();
+> LOCAL	BOOL	disp_hold_paint = FALSE;	/* start changed, panning may follow */
+> LOCAL	ULONG	disp_hold_time = 0;		/* GetPerfCounter() of that change */
+> LOCAL	ULONG	disp_last_paint = 0;		/* GetPerfCounter() of last update */
+> LOCAL	ULONG	vga_raster_start = 0;		/* RefreshStartTime of vga_ipstat1_inb */
+> #endif /* NTVDM */
+1561a1585,1588
+> #ifdef NTVDM
+> 							disp_hold_paint = TRUE;		/* panning may follow */
+> 							disp_hold_time = GetPerfCounter();
+> #endif
+1598a1626,1629
+> #ifdef NTVDM
+> 						disp_hold_paint = TRUE;		/* panning may follow */
+> 						disp_hold_time = GetPerfCounter();
+> #endif
+1667a1699,1729
 > #ifdef V7VGA
 > 					/*
 > 					 * Any write here abandons a VBE 2.0 framebuffer mode.
@@ -305,6 +367,54 @@
 > 						flag_mode_change_required();
 > 					}
 > #endif /* V7VGA */
+2527a2590,2613
+> #ifdef NTVDM
+> /* TRUE while a screen update should wait: the start address changed and the
+>  * panning that goes with it has not been written yet, until the end of the
+>  * next vertical retrace (= end of an IPSTAT1 cycle, which runs continuously
+>  * from vga_raster_start), and never for more than 50 ms of updates. */
+> GLOBAL int vga_display_paint_held IFN0()
+> {
+> 	ULONG now = GetPerfCounter();
+> 	ULONG phase;
+> 
+> 	if (disp_hold_paint) {
+> 		phase = vga_raster_start % IPSTAT1_CYCLE_TIME;
+> 		if (now - disp_hold_time < 3 * IPSTAT1_CYCLE_TIME &&
+> 		    now - disp_last_paint < 500 &&
+> 		    (now - phase) / IPSTAT1_CYCLE_TIME ==
+> 		    (disp_hold_time - phase) / IPSTAT1_CYCLE_TIME)
+> 			return 1;
+> 		disp_hold_paint = FALSE;
+> 	}
+> 	disp_last_paint = now;
+> 	return 0;
+> }
+> #endif /* NTVDM */
+> 
+2607a2694
+>    vga_raster_start = RefreshStartTime;	/* raster phase for vga_display_paint_held */
+2965a3053,3055
+> #ifdef NTVDM
+> 			disp_hold_paint = FALSE;	/* start address and panning complete */
+> #endif
+3543a3634,3649
+> }
+> 
+> /* Horizontal pel panning for the 256-colour renderers (nt_vga.c), in source
+>    bytes (= pixels): the register counts half pixels in 8-bit modes, so 0, 2,
+>    4, 6 shift by 0..3 pixels.  Below the line-compare split (painted with
+>    vga_paint_split_area set by vga_split_graph_update) there is no panning
+>    when the AC mode register's pixel panning mode bit (10h bit 5) is set.
+>    Smooth scrollers (Tubular Worlds) use the hidden 0..3 pixels at the left
+>    edge to build the next column; ignoring the panning showed them. */
+> IMPORT int vga_paint_split_area;
+> int vga_get_pel_shift_256 IFN0()
+> {
+>     if (vga_paint_split_area &&
+>         (attribute_controller.mode_control.as.abyte & 0x20))
+>         return 0;
+>     return (attribute_controller.horizontal_pel_panning.as.abyte & 0x07) >> 1;
 --- NT4\private\mvdm\softpc.new\host\src\config.c
 +++ nt\private\mvdm\softpc.new\host\src\config.c
 45a46
@@ -415,7 +525,7 @@
 >                 nt_invalidate_dibits_drain();
 698a709
 >                 nt_vlt_reset();
-1024a1036,1232
+1024a1036,1234
 > /*
 >  * Is a VBE 2.0 linear-frame-buffer mode on the screen right now?
 >  *
@@ -613,11 +723,16 @@
 >     return 1;
 > }
 > 
-1084c1292
+> extern int vga_display_paint_held(void);   /* vga_prts.c: panning for a new start may follow */
+> 
+1026a1237,1238
+>     if (vga_display_paint_held())
+>         return;
+1084c1296
 <                     set_the_vlt();
 ---
 >                     set_the_vlt_tick();
-1675c1883,1893
+1675c1887,1897
 <                 if (get_seq_chain4_mode() && get_chain4_mode())
 ---
 >                 /*
@@ -631,7 +746,7 @@
 >                  */
 >                 if (vesa_painting_enabled ||
 >                     (get_seq_chain4_mode() && get_chain4_mode()))
-2091a2310,2355
+2091a2314,2359
 > /*
 >  * Palette apply cache.
 >  *
@@ -678,9 +793,9 @@
 >     vlt_may_skip = FALSE;
 > }
 > 
-2133a2398
+2133a2402
 >     BOOL vlt_same = FALSE;
-2157c2422,2427
+2157c2426,2431
 <             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 ---
 >             vlt_same = nt_vlt_unchanged(vga_color);
@@ -689,7 +804,7 @@
 >                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 >                 nt_vlt_remember(vga_color);
 >             }
-2215c2485,2490
+2215c2489,2494
 <             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 ---
 >             vlt_same = nt_vlt_unchanged(vga_color);
@@ -698,14 +813,14 @@
 >                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 >                 nt_vlt_remember(vga_color);
 >             }
-2284c2559,2562
+2284c2563,2566
 <     if (sc.ScreenBufHandle)             // only sensible in gfx context
 ---
 >     if (sc.ScreenBufHandle && !vlt_same && vlt_may_skip
 >         && nt_palette_apply_async(sc.ScreenBufHandle, sc.ColPalette))
 >         ;                               // the paint tick's: queued
 >     else if (sc.ScreenBufHandle && !vlt_same) // only sensible in gfx context
-2709a2988
+2709a2992
 >         nt_vlt_reset();
 --- NT4\private\mvdm\softpc.new\host\src\nt_msscs.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_msscs.c
@@ -743,7 +858,49 @@
 > #include "vesa.h"
 > #endif /* V7VGA */
 > 
-1320a1327,1352
+58a65,66
+> extern int vga_get_pel_shift_256(void);   /* vga_prts.c: 256-colour pel panning */
+> 
+111c119
+<     ref_data_ptr = &EGA_plane0123[offset];
+---
+>     ref_data_ptr = &EGA_plane0123[offset + vga_get_pel_shift_256()];
+210c218
+<     ref_data_ptr = &EGA_plane0123[offset];
+---
+>     ref_data_ptr = &EGA_plane0123[offset + vga_get_pel_shift_256()];
+327c335
+<     ref_data_ptr = &EGA_plane0123[offset];
+---
+>     ref_data_ptr = &EGA_plane0123[offset + vga_get_pel_shift_256()];
+465c473,474
+<     ref_p0 = (ULONG *) get_regen_ptr(0, offset << 2);
+---
+>     ref_p0 = (ULONG *) ((UTINY *) get_regen_ptr(0, offset << 2) +
+>                         vga_get_pel_shift_256());
+590c599,600
+<     ref_p0 = (ULONG *) get_regen_ptr(0, offset << 2);
+---
+>     ref_p0 = (ULONG *) ((UTINY *) get_regen_ptr(0, offset << 2) +
+>                         vga_get_pel_shift_256());
+724c734,735
+<     ref_p0 = (ULONG *) get_regen_ptr(0, offset << 2);
+---
+>     ref_p0 = (ULONG *) ((UTINY *) get_regen_ptr(0, offset << 2) +
+>                         vga_get_pel_shift_256());
+861c872
+<     ref_p0 = get_regen_ptr(0, offset << 2);
+---
+>     ref_p0 = get_regen_ptr(0, offset << 2) + vga_get_pel_shift_256();
+975c986
+<     ref_p0 = get_regen_ptr(0, offset << 2);
+---
+>     ref_p0 = get_regen_ptr(0, offset << 2) + vga_get_pel_shift_256();
+1134c1145
+<     ref_p0 = get_regen_ptr(0, offset << 2);
+---
+>     ref_p0 = get_regen_ptr(0, offset << 2) + vga_get_pel_shift_256();
+1320a1332,1357
 > /*
 >  * Source of the displayed bytes for the V7 256-colour paint routines.
 >  *
@@ -770,60 +927,60 @@
 >     return &EGA_plane0123[offset];
 > }
 > 
-1330a1363
+1330a1368
 >     int source_bpl;
-1364c1397,1399
+1364c1402,1404
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 > 
 >     ref_data_ptr = v7vga_source(offset, &source_bpl);
 > 
-1377,1378c1412
+1377,1378c1417
 <         for(i = 0; i < width; i++)
 <             *dest_ptr++ = *data_ptr++;
 ---
 >         memcpy(dest_ptr, data_ptr, width);
-1381c1415
+1381c1420
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
-1393a1428
+1393a1433
 >     /* conhost repaint costs ~1 ms per call; let the invalidate thread make it */
-1395,1398c1430
+1395,1398c1435
 <         if (!InvalidateConsoleDIBits(sc.ScreenBufHandle, &rect))
 <                 assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
 <                          GetLastError() );
 <         //DisplayErrorTerm(EHS_FUNC_FAILED,GetLastError(),__FILE__,__LINE__);
 ---
 >         nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
-1416a1449
+1416a1454
 >     int source_bpl;
-1451,1452c1484,1485
+1451,1452c1489,1490
 <     ref_data_ptr = (unsigned char *) &EGA_plane0123[offset] +
 <                    (height - 1) * get_offset_per_line();
 ---
 >     ref_data_ptr = v7vga_source(offset, &source_bpl) +
 >                    (height - 1) * source_bpl;
-1502c1535
+1502c1540
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
-1525a1559
+1525a1564
 >     /* conhost repaint costs ~1 ms per call; let the invalidate thread make it */
-1527,1530c1561
+1527,1530c1566
 <         if (!InvalidateConsoleDIBits(sc.ScreenBufHandle, &rect))
 <                 assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
 <                          GetLastError() );
 <         //DisplayErrorTerm(EHS_FUNC_FAILED,GetLastError(),__FILE__,__LINE__);
 ---
 >         nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
-1546a1578
+1546a1583
 >     int source_bpl;
-1580c1612
+1580c1617
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 >     ref_data_ptr = v7vga_source(offset, &source_bpl);
-1601c1633
+1601c1638
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;

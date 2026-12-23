@@ -174,6 +174,15 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
 #ifndef WHP_DELAYED_IRQ_MIN_COUNT
 #define WHP_DELAYED_IRQ_MIN_COUNT (1193182UL / 400)  /* pace only PIT <= ~400 Hz */
 #endif
+/* Real-mode guests get the timed delivery only for a slow reprogrammed PIT
+ * (above the 18.2 Hz default, at most ~100 Hz).  Untimed, each heartbeat's
+ * ticks reach the guest back to back: Tubular Worlds runs a whole frame per
+ * IRQ0 and re-arms the PIT from the handler, so the burst collapsed to one
+ * frame per heartbeat (~19 fps).  Faster real-mode rates stay untimed
+ * (SkyRoads 180 Hz, Wolf3D 700 Hz lost guest CPU and ticks when paced). */
+#ifndef WHP_RM_PACED_MIN_COUNT
+#define WHP_RM_PACED_MIN_COUNT (1193182UL / 100)
+#endif
 #if WHP_DELAYED_IRQ_POLL
 extern volatile ULONG g_DelayIrqPollMode;
 extern void host_DelayHwInterruptPoll(void);
@@ -4566,8 +4575,13 @@ cpu_simulate(
                 s_last_pm_tick = now_tick;
                 s_seen_pm = 1;
             }
-            g_DelayIrqPollMode = s_seen_pm && now_tick - s_last_pm_tick < 250 &&
-                                 GetTimer0InitialCount() >= WHP_DELAYED_IRQ_MIN_COUNT;
+            {
+                unsigned long pit0 = GetTimer0InitialCount();
+                g_DelayIrqPollMode =
+                    (s_seen_pm && now_tick - s_last_pm_tick < 250 &&
+                     pit0 >= WHP_DELAYED_IRQ_MIN_COUNT) ||
+                    (pit0 >= WHP_RM_PACED_MIN_COUNT && pit0 < 65536 && pit0 != 0);
+            }
         }
 #endif
 
