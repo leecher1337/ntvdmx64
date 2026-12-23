@@ -1,0 +1,22 @@
+--- NT4\private\mvdm\softpc.new\host\src\nt_devs.c
++++ nt\private\mvdm\softpc.new\host\src\nt_devs.c
+639d638
+<         case SEEK:
+645a645,649
+>         case SEEK:
+>             /* positioning hint only; report success instead of an error that
+>                also closed the drive handle (Worms United SEEKs before PLAY) */
+>             break;
+> 
+696a701,703
+>                 /* a real drive reports busy as soon as play starts; games
+>                    (Worms United) repeat PLAY until they see the bit */
+>                 VdmReq->rhStatus |= CDSTAT_BUSY;
+983c990
+<                 tnoinfo->trkctl = Track->Control;
+---
+>                 tnoinfo->trkctl = (BYTE)((Track->Control << 4) | Track->Adr);
+995c1002
+<                 qinfo->ctladr = DrvInfo->current.Control | DrvInfo->current.ADR<<4;
+---
+>                 qinfo->ctladr = (BYTE)((DrvInfo->current.Control << 4) | DrvInfo->current.ADR);

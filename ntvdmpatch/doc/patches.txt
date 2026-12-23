@@ -148,6 +148,10 @@ mouse.patch         - Some DOS-applications define a mouse window above video
                       resolution via INT 33h/7,8 functions leading to wrong mouse
                       coordinates, as the grid is not scaled properly. This patch
                       tries to account for this.
+mscdex.patch        - MSCDEX device requests: report the track CTRL/ADR byte with
+                      control in the high nibble (data track = 40h) as the spec
+                      requires, accept SEEK, flag BUSY right after PLAY AUDIO.
+                      Bug also present in classic NTVDM.
 ntvdmctl.patch      - Removes NtVdmControl calls not working on x64 Windows
 ntmem.patch         - Prevent crash on access of DOS application to uncommitted 
                       memory
