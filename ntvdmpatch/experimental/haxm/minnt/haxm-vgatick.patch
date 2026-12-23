@@ -404,7 +404,15 @@
 > #define IPSTAT1_STATE_3     	(IPSTAT1_STATE_2 + 10)
 > #define IPSTAT1_CYCLE_TIME  	IPSTAT1_STATE_3
 > #elif defined(NTVDM)
-2542a2606,2612
+2462a2526,2529
+>    SAVED ULONG LastReadTime=0;     /* previous 3DAh read (100 us units) */
+>    SAVED ULONG VsSeenCycle=0;      /* cycle in which VS=1 was reported */
+>    SAVED ULONG VsOverCycle=0;      /* cycle whose retrace has been used up */
+>    ULONG ReadGap;
+2519a2587,2588
+>    ReadGap = CurrTime - LastReadTime;
+>    LastReadTime = CurrTime;
+2542a2612,2618
 > #ifdef IPSTAT1_FAST_DE
 >        {   /* horizontal retrace: alternate on every read */
 >            SAVED int hs_flip = 0;
@@ -412,5 +420,29 @@
 >            *value |= (half_word)hs_flip;
 >        }
 > #else
-2544a2615
+2544a2621
 > #endif
+2554,2555c2631,2650
+<        *value = 0x0d;
+<        input_status_register_zero.as_bfld.crt_interrupt = 1;   /* = VS */
+---
+>        /*
+>         * A real vertical retrace lasts ~64 us; ours lasts 1 ms so that
+>         * polling loops with slow (VM exit) reads cannot miss it.  A program
+>         * that saw VS, went away to draw a frame (no 3DAh read for >= 2
+>         * units, 100-300 us) and waits for VS again would find it still set
+>         * and draw several frames per refresh (WONDER! intro: scroller far
+>         * too fast).  For such a program the retrace is over.
+>         */
+>        if (VsOverCycle != RefreshStartTime &&
+>            VsSeenCycle == RefreshStartTime && ReadGap >= 2) {
+>            VsOverCycle = RefreshStartTime;
+>        }
+>        if (VsOverCycle == RefreshStartTime) {
+>            *value = 0x05;
+>            input_status_register_zero.as_bfld.crt_interrupt = 0;   /* = !VS */
+>        } else {
+>            VsSeenCycle = RefreshStartTime;
+>            *value = 0x0d;
+>            input_status_register_zero.as_bfld.crt_interrupt = 1;   /* = VS */
+>        }

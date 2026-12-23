@@ -256,25 +256,58 @@
 > 
 > #define DSP_WRITE_SILENCE   0x80    // output silence block (8-bit length)
 > 
-172c196,198
+155a180,194
+> // A real DSP needs some microseconds after the reset before the AAh reply
+> // is ready, so a status read right after the reset sees bit 7 clear.  Some
+> // drivers depend on that: STMIK 0.2 (Future Crew) loops on 2xEh until bit 7
+> // is CLEAR and only then reads AAh from 2xAh, without waiting for bit 7 to
+> // be set; with the reply ready at once it reads 2xEh=FFh 1000 times and
+> // reports "no card" (Razor 1911 WONDER! intro).  So the first status read
+> // within DSP_RESET_HIDE_US of a reset reports bit 7 clear; AAh itself can be
+> // read at once, and a driver that polls for bit 7 only loses one iteration.
+> //
+> 
+> #define DSP_RESET_HIDE_US 1000
+> static BOOL     DspResetHide = FALSE;   // next 2xEh read may hide the reply
+> static LONGLONG DspResetTime;           // QPC of the completed reset
+> 
+> //
+172c211,213
 <     DirectModeSingleByteWrite
 ---
 >     DirectModeSingleByteWrite,
 >     SilenceFirstByte,
 >     SilenceSecondByte
-513a540
+513a555
 >     SbStreamTerminate();
-570c597,603
+570c612,635
 <     *data = DSPReadState != NothingToRead ? 0xFF : 0x7F;
 ---
 >     *data = (DSPReadState != NothingToRead || SbStreamDspPending()) ? 0xFF : 0x7F;
+> 
+>     //
+>     // First read right after a reset: the reply is not ready yet (see
+>     // DSP_RESET_HIDE_US).
+>     //
+> 
+>     if (DspResetHide) {
+>         LARGE_INTEGER now, freq;
+> 
+>         DspResetHide = FALSE;
+>         QueryPerformanceCounter(&now);
+>         QueryPerformanceFrequency(&freq);
+>         if (DSPReadState == Reset &&
+>             (now.QuadPart - DspResetTime) * 1000000 < freq.QuadPart * DSP_RESET_HIDE_US) {
+>             *data = 0x7F;
+>         }
+>     }
 > 
 >     //
 >     // Reading 2xEh acknowledges the 8-bit DMA interrupt.
 >     //
 > 
 >     SbStreamAckIrq();
-595a629,636
+595a661,668
 >     //
 >     // SB16 replies (version, copyright) queued by nt_sbstream.c
 >     //
@@ -283,7 +316,20 @@
 >         return;
 >     }
 > 
-700a742,749
+662a736,737
+>         LARGE_INTEGER now;
+> 
+673a749,757
+> 
+>         //
+>         // Start the reply delay when the reset is done: ResetAll() can take
+>         // milliseconds (stopping playback), the guest polls right away.
+>         //
+> 
+>         QueryPerformanceCounter(&now);
+>         DspResetTime = now.QuadPart;
+>         DspResetHide = TRUE;
+700a785,792
 >     //
 >     // SB16 (BLASTER T6): DSP 4.xx commands are handled by nt_sbstream.c
 >     //
@@ -292,13 +338,13 @@
 >         return;
 >     }
 > 
-770a820,824
+770a863,867
 >         if (SbStreamEnabled()) {
 >             DisplaySbMode(DISPLAY_SINGLE);
 >             SbStreamStart(FALSE, FALSE);
 >             break;
 >         }
-796a851,860
+796a894,903
 >     case SilenceFirstByte:
 >         blockSize = (DWORD)data;
 >         DSPWriteState = SilenceSecondByte;
@@ -309,43 +355,43 @@
 >         SbStreamSilence(blockSize + (((DWORD)data) << 8));
 >         break;
 > 
-903a968,971
+903a1011,1014
 >         if (SbStreamEnabled()) {
 >             SbStreamRaiseIrq();
 >             break;
 >         }
-928a997,1000
+928a1040,1043
 >         if (SbStreamEnabled()) {
 >             SbStreamPause(TRUE);
 >             break;
 >         }
-933a1006,1009
+933a1049,1052
 >         if (SbStreamEnabled()) {
 >             SbStreamPause(FALSE);
 >             break;
 >         }
-938a1015,1018
+938a1058,1061
 >         if (SbStreamEnabled()) {
 >             SbStreamExitAuto();
 >             break;
 >         }
-951a1032,1035
+951a1075,1078
 >         if (SbStreamEnabled()) {
 >             SbStreamStart(FALSE, TRUE);
 >             break;
 >         }
-961a1046,1050
+961a1089,1093
 >         if (SbStreamEnabled()) {
 >             DisplaySbMode(DISPLAY_AUTO);
 >             SbStreamStart(TRUE, FALSE);
 >             break;
 >         }
-991a1081,1084
+991a1124,1127
 >         if (SbStreamEnabled()) {
 >             SbStreamStart(TRUE, TRUE);
 >             break;
 >         }
-999a1093,1101
+999a1136,1144
 >     case DSP_WRITE_SILENCE:
 >         if (SbStreamEnabled()) {
 >             dprintf2(("Cmd- DSP silence"));
@@ -355,9 +401,9 @@
 >         dprintf2(("Unrecognized DSP command %2X", command));
 >         break;
 > 
-1000a1103
+1000a1146
 >         SbStreamUnknownCmd(command);
-1027a1131,1149
+1027a1174,1192
 >     if (SbStreamEnabled()) {
 > 
 >         //
@@ -377,10 +423,10 @@
 >         return;
 >     }
 > 
-1527a1650,1651
+1527a1693,1694
 >     SbStreamSpeaker(On);
 > 
-2182a2307,2310
+2182a2350,2353
 > 
 >     if (SbStreamActive()) {
 >         return;                 // DMA registers are updated live

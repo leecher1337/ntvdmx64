@@ -76,7 +76,22 @@
 >                     }
 >                 }
 > #endif
-3159a3232,3247
+3159a3232,3262
+>         /*
+>          * The next byte is normally loaded when the guest EOIs the keyboard
+>          * interrupt (KbdEOIHook).  A program that masks IRQ 1 at the PIC and
+>          * polls port 60h (WONDER! intro: ESC check) never EOIs, so the first
+>          * byte stayed in the buffer forever.  A real 8042 frees the buffer
+>          * on this read; do that while IRQ 1 is masked.
+>          */
+>         if ((VirtualIca[KEYBOARD_INT_ADAPTER].ica_imr & (1 << KEYBOARD_INT_LINE)) &&
+>             bKbdEoiPending && output_full) {
+>             ica_clear_int(KEYBOARD_INT_ADAPTER, KEYBOARD_INT_LINE);
+>             bKbdEoiPending = FALSE;
+>             output_full = FALSE;
+>             continue_output();
+>         }
+> 
 > #ifdef HAXM
 >         /* If this byte was surfaced by the polling deadlock-breaker (kbd_inb
 >          * port-0x64), the normal EOI-driven consume (KbdEOIHook -> output_full=0

@@ -436,6 +436,19 @@ movement to the program. Select "Display Mouse Pointer" in the same menu
 to release the mouse again.
 
 
+A game hangs when enabling Sound Blaster sound, or plays sound for a
+second and then stops
+---------------------------------------------------------------------------
+Some old programs don't read the BLASTER environment variable but use fixed
+Sound Blaster settings, usually port 220, IRQ 7, DMA 1 (the factory
+default of the original Sound Blaster up to the SB Pro). NTVDM emulates the
+card on the IRQ given in the SET BLASTER line of autoexec.nt, IRQ 5 by
+default. If the program waits for IRQ 7, it never gets an interrupt.
+Change I5 to I7 in the SET BLASTER line of autoexec.nt (or in the
+autoexec file of the program's .PIF) and start the program in a new
+console window, as BLASTER is only read when NTVDM starts.
+
+
 When launching a DOS program from a user's console, it doesn't start on
 first launch and on second launch, I get System Error 4001h
 ---------------------------------------------------------------------------
