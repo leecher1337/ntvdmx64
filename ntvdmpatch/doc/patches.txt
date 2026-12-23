@@ -8,6 +8,8 @@ Description of the necessary patches included in this package
 appcompat.patch     - Enable AppCompat support (Compatibility shims)
 callconv.patch      - Patches wrong calling conventions in host-code
 ccpu.patch          - Patches the CCPU to compile on i386 and support Yoda
+                      Also fixes HLT advancing IP twice (execution resumed one
+                      byte into the next instruction once an interrupt woke it).
 ccpu_regs.patch     - Adds functions to access registers from the CCPU 
                       externally from other modules requiring them.
 ccpu_segperm.patch  - Patches a potential bug in the CCPU that causes
@@ -171,6 +173,9 @@ timers.patch        - Fix crash on startup caued by uninitialized timer
                       defaults.
 timerstdy.patch     - Helps that the timer tick rate is steady and not 
                       fluctuating.
+                      While the CPU is halted (HLT with IF=1) a real IRQ0 is
+                      raised even if INT 8/1Ch are unhooked, so the guest is
+                      woken (Titus the Fox protection).
 quicked.patch       - Disable Quick edit when entering DOS app or graphics mode
                       to prevent conhost-crashes
 rasterfont.patch    - On a host whose system ANSI codepage is DBCS, conhost only

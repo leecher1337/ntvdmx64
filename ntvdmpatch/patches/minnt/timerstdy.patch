@@ -1,6 +1,18 @@
 --- NT4\private\mvdm\softpc.new\base\system\timer.c
 +++ nt\private\mvdm\softpc.new\base\system\timer.c
-2369a2370,2388
+436a437,442
+> /* Set while the CPU sits in HLT waiting for an interrupt (WHP/HAXM monitor,
+>  * CCPU HLT loop): timer_generate_int must then raise a real IRQ0 even
+>  * though INT 8/1Ch are unhooked, or the guest is never woken (Titus the
+>  * Fox protection: STI;HLT before it hooks INT 8). */
+> GLOBAL volatile int g_TimerForceIrq0 = 0;
+> 
+2101c2107,2108
+<     if (!getIF() || ((hi != TimerInt1CSeg || lo != TimerInt1COff) && wrap != 0xcf) ||
+---
+>     if (g_TimerForceIrq0 ||
+>         !getIF() || ((hi != TimerInt1CSeg || lo != TimerInt1COff) && wrap != 0xcf) ||
+2369a2377,2395
 >             /* Remainder-carry so the average IRQ0 rate is EXACT: plain
 >              * 65536/initialCount floors ~0.7-0.9 ticks every call -> the timer
 >              * ran ~9% slow on all backends (DOOM 140Hz -> 126Hz, SKYROADS
@@ -20,7 +32,7 @@
 >             static unsigned long timer0_frac = 0;
 >             unsigned long wrap0;
 >             host_ica_lock();
-2371c2390,2394
+2371c2397,2401
 <             return 65536/pcu->initialCount;
 ---
 >             timer0_frac += 65536;

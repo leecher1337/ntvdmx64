@@ -105,15 +105,24 @@
 > 
 > /* dpmi32: real mode hardware interrupt hooked in protected mode */
 > IMPORT IBOOL DpmiRmHwIntRedirect IPT3(IU32, IntNumber, IU16 *, pCs, IU16 *, pIp);
-3873a3878
+165a170,171
+> extern volatile int g_TimerForceIrq0;   /* timer.c */
+> 
+3873a3880
 > #ifdef BOP8086 /* This used to be BOP on 8086, but is SALC on 286+, emulate old BOP? */
-3889a3895,3897
+3889a3897,3899
 > #else   /* BOP8086 */
 >       SET_AL(GET_CF()?0xFF:0);
 > #endif  /* BOP8086 */
-4658a4667
+4220a4231
+>       p_start = p;   /* IP already updated: no second advance after the switch */
+4224a4236
+>        g_TimerForceIrq0 = 1;   /* timer.c: real IRQ0 while halted */
+4252a4265
+>        g_TimerForceIrq0 = 0;
+4658a4672
 > 	 {
-4659a4669,4679
+4659a4674,4684
 > 	 /* real mode: hooked in protected mode -> DOSX reflector, not the IVT */
 > 	 if (!GET_PE())
 > 	    {

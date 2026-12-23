@@ -1910,6 +1910,49 @@ out:
 }
 #endif /* HAXM_VRAM_INTERP */
 
+/*
+ * HLT with interrupts enabled: keep the guest halted until the 8259 really
+ * hands out an interrupt (ica_intack), as a real CPU does, instead of
+ * resuming after the HLT at once or ending the VDM.  Titus the Fox's
+ * protection (E.Zmiro) does STI;HLT twice and relies on the second IRQ0
+ * arriving through the timer vector it has just swapped in; resuming early
+ * falls into its decoy decrypt loop.  Bail out if a hardware IRQ stays
+ * pending for ~100 ms without being acked (stale interrupt shadow), and
+ * when the VDM is told to stop.
+ */
+static void haxm_halt_until_interrupt(void)
+{
+    extern BOOL g_HltIrqAcked;      /* int.c */
+    extern volatile int g_TimerForceIrq0;   /* timer.c */
+    extern BOOL g_RmHwIntDispatched;
+    DWORD bytes;                    /* HAXM_SET_REGS */
+    int stuck = 0;
+
+    g_HltIrqAcked = FALSE;
+    g_TimerForceIrq0 = 1;           /* real IRQ0 even if INT 8 unhooked */
+    for (;;) {
+#if HAXM_DELAYED_IRQ_POLL
+        host_DelayHwInterruptPoll();
+#endif
+        if (*pNtVDMState & VDM_INTERRUPT_PENDING) {
+            DispatchInterrupts();
+            if (g_RmHwIntDispatched) {
+                g_RmHwIntDispatched = FALSE;
+                HAXM_SET_REGS();
+            }
+        }
+        if (g_HltIrqAcked || !ContinueExecution)
+            break;
+        if (*pNtVDMState & VDM_INT_HARDWARE) {
+            if (++stuck >= 100)
+                break;
+        } else
+            stuck = 0;
+        Sleep(1);
+    }
+    g_TimerForceIrq0 = 0;
+}
+
 EXPORT
 VOID
 cpu_simulate(
@@ -2196,6 +2239,12 @@ Return Value:
              * guest's IF allows it.  Do NOT dispatch here: the kick can land
              * with IF=0, and only the kernel's interrupt-window logic respects
              * that. */
+            break;
+
+        case HAX_EXIT_HLT:
+            /* the driver already stepped past the HLT */
+            if (state._eflags & 0x200)
+                haxm_halt_until_interrupt();
             break;
 
         case HAX_EXIT_STATECHANGE:

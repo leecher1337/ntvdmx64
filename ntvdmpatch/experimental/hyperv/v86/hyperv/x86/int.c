@@ -64,6 +64,10 @@ extern host_addr Start_of_M_area;
 extern struct vcpu_state_t state;
 BOOL DpmiRmHwIntRedirect(ULONG IntNumber, PUSHORT pCs, PUSHORT pIp);
 
+/* Set whenever ica_intack hands out an interrupt to the guest; monitor.c
+ * keeps a guest that executed HLT (IF=1) halted until this happens. */
+BOOL g_HltIrqAcked;
+
 static BOOL
 RmInterruptShadow(
     VOID
@@ -322,6 +326,8 @@ Notes:
 			    && !RmInterruptShadow()) {
 				ULONG IretHookAddress = 0L;
 				int InterruptNumber = ica_intack(&IretHookAddress);
+				if (InterruptNumber != -1)
+					g_HltIrqAcked = TRUE;
 				if (InterruptNumber != -1 && !RmHwIntRedirect(InterruptNumber))
 					hyperv_inject_interrupt((uint32_t)InterruptNumber);
 				*pNtVDMState &= ~VDM_INT_HARDWARE;
@@ -395,6 +401,7 @@ Return Value:
     if (InterruptNumber == -1) { // skip spurious ints
         return;
         }
+    g_HltIrqAcked = TRUE;
 
 	/* host_swint_hook() in CCPU -> Software INT hooks --> VdmInstallSoftwareIntHandler(DpmiSwIntHandler); in DPMI32
 	 * Dieser handler ersetzt die normale Interrupbehandlung, wenn ausgefuehrt!

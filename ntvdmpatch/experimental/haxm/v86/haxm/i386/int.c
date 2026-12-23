@@ -63,6 +63,9 @@ extern host_addr Start_of_M_area;
  */
 extern struct vcpu_state_t state;
 BOOL g_RmHwIntDispatched;     /* monitor.c: registers changed, HAXM_SET_REGS */
+/* Set whenever ica_intack hands out an interrupt to the guest; monitor.c
+ * keeps a guest that executed HLT (IF=1) halted until this happens. */
+BOOL g_HltIrqAcked;
 BOOL DpmiRmHwIntRedirect(ULONG IntNumber, PUSHORT pCs, PUSHORT pIp);
 
 static BOOL
@@ -300,6 +303,7 @@ Notes:
 		    int InterruptNumber = ica_intack(&IretHookAddress);
 
 			if (InterruptNumber != -1) {
+				g_HltIrqAcked = TRUE;
 				if (!RmHwIntRedirect(InterruptNumber))
 					DeviceIoControl(hVCPU, HAX_VCPU_IOCTL_INTERRUPT, &InterruptNumber, sizeof(InterruptNumber), NULL, 0, &bytes, NULL);
 				SbStreamNoteInject((ULONG)InterruptNumber);
@@ -370,6 +374,7 @@ Return Value:
     if (InterruptNumber == -1) { // skip spurious ints
         return;
         }
+    g_HltIrqAcked = TRUE;
     SbStreamNoteInject((ULONG)InterruptNumber);
 
 	/* host_swint_hook() in CCPU -> Software INT hooks --> VdmInstallSoftwareIntHandler(DpmiSwIntHandler); in DPMI32

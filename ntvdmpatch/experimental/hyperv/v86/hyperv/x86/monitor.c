@@ -4333,6 +4333,43 @@ static int hyperv_mouse_bop_fastpath(const WHV_RUN_VP_EXIT_CONTEXT *exit)
     return 1;
 }
 
+/*
+ * HLT with interrupts enabled: keep the guest halted until the 8259 really
+ * hands out an interrupt (ica_intack), as a real CPU does, instead of
+ * resuming after the HLT at once or ending the VDM.  Titus the Fox's
+ * protection (E.Zmiro) does STI;HLT twice and relies on the second IRQ0
+ * arriving through the timer vector it has just swapped in; resuming early
+ * falls into its decoy decrypt loop.  Bail out if a hardware IRQ stays
+ * pending for ~100 ms without being acked (stale interrupt shadow), and
+ * when the VDM is told to stop.
+ */
+static void whp_halt_until_interrupt(void)
+{
+    extern BOOL g_HltIrqAcked;      /* int.c */
+    extern volatile int g_TimerForceIrq0;   /* timer.c */
+    int stuck = 0;
+
+    g_HltIrqAcked = FALSE;
+    g_TimerForceIrq0 = 1;           /* real IRQ0 even if INT 8 unhooked */
+    for (;;) {
+#if WHP_DELAYED_IRQ_POLL
+        host_DelayHwInterruptPoll();
+#endif
+        if (*pNtVDMState & VDM_INTERRUPT_PENDING)
+            DispatchInterrupts();
+        if (g_HltIrqAcked || !ContinueExecution ||
+            !hyperv_pending_interruption_slot_free())
+            break;
+        if (*pNtVDMState & VDM_INT_HARDWARE) {
+            if (++stuck >= 100)
+                break;
+        } else
+            stuck = 0;
+        Sleep(1);
+    }
+    g_TimerForceIrq0 = 0;
+}
+
 EXPORT
 VOID
 cpu_simulate(
@@ -4716,7 +4753,9 @@ cpu_simulate(
              * read state, so just keep GPRs marked clean (they came from
              * the last flush and HLT did not modify GPRs). */
             tunnel->_exit_status = HAX_EXIT_HLT;
-            if (*pNtVDMState & VDM_INTERRUPT_PENDING)
+            if (state._eflags & 0x200)
+                whp_halt_until_interrupt();
+            else if (*pNtVDMState & VDM_INTERRUPT_PENDING)
                 DispatchInterrupts();
             else
                 ContinueExecution = FALSE;
