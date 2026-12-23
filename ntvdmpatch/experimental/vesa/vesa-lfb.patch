@@ -252,22 +252,85 @@
 <                         (*paint_screen)((dirty_vc_offset<<2) + dirty_frig + cur_start,
 ---
 >                         (*paint_screen)((dirty_vc_offset<<2) + current_paint_alignment + dirty_frig + cur_start,
-2101a2116
->                                 current_paint_alignment = (get_screen_start() + start_line*opl) & 3;
-2102a2118
+2038a2053,2075
+> /*
+>  * Display start as a byte offset into the paint source.  The CRTC start
+>  * address counts in units of the CRTC memory address: with chain 4 (mode
+>  * 13h, doubleword addressing) one unit is 4 pixels, but the chained 256
+>  * colour painters read EGA_plane0123 linearly, one byte per pixel, and
+>  * opl/bpl are linear bytes too.  Using the raw register shifted a mode 13h
+>  * picture 4x too little horizontally (Digital Dream intro: skull centred
+>  * instead of left).  V7 sequential chain 4 (VESA modes) is already scaled
+>  * by update_crt_banking(); unchained modes paint in CRTC units.
+>  */
+> LOCAL int vga_linear_screen_start IFN0()
+> {
+>         int start = get_screen_start();
+> 
+> #ifdef V7VGA
+>         if (get_seq_chain4_mode())
+>                 return start;
+> #endif /* V7VGA */
+>         if (get_chain4_mode())
+>                 start <<= 2;
+>         return start;
+> }
+> 
+2045a2083
+>         int             vga_start = vga_linear_screen_start();
+2055c2093
+<                         register        byte    *vcopy = &video_copy[get_screen_start()>>2];
+---
+>                         register        byte    *vcopy = &video_copy[vga_start>>2];
+2058c2096
+<                         (*paint_screen)( get_screen_start(), 0, 0, bpl, screen_height );
+---
+>                         (*paint_screen)( vga_start, 0, 0, bpl, screen_height );
+2072,2073c2110,2111
+<                         start_line = (((IS32)getVideodirty_low()<<2) - get_screen_start())/opl;
+<                         end_line = (((IS32)getVideodirty_high()<<2) - get_screen_start())/opl + 1;  /* changed from +2, but I'm not happy. WJG 24/5/89 */
+---
+>                         start_line = (((IS32)getVideodirty_low()<<2) - vga_start)/opl;
+>                         end_line = (((IS32)getVideodirty_high()<<2) - vga_start)/opl + 1;  /* changed from +2, but I'm not happy. WJG 24/5/89 */
+2096c2134
+<                                                 next = v7_search_video_copy(start_line,end_line,(get_screen_start()+start_line*opl)>>2);
+---
+>                                                 next = v7_search_video_copy(start_line,end_line,(vga_start+start_line*opl)>>2);
+2099c2137
+<                                                 next = search_video_copy(start_line,end_line,(get_screen_start()+start_line*opl)>>2);
+---
+>                                                 next = search_video_copy(start_line,end_line,(vga_start+start_line*opl)>>2);
+2101c2139,2140
+<                                         next = search_video_copy_aligned(start_line,end_line,(get_screen_start()+start_line*opl)>>2);
+---
+>                                         next = search_video_copy_aligned(start_line,end_line,(vga_start+start_line*opl)>>2);
+>                                 current_paint_alignment = (vga_start + start_line*opl) & 3;
+2102a2142
 >                                 current_paint_alignment = 0;
-2160a2177
+2132a2173
+>         int             vga_start = vga_linear_screen_start();
+2157,2158c2198,2199
+<                 memset(&video_copy[get_screen_start()>>2],0,screen_split*quarter_opl);
+<                 (*paint_screen)( get_screen_start(), 0, 0, bpl, screen_split );
+---
+>                 memset(&video_copy[vga_start>>2],0,screen_split*quarter_opl);
+>                 (*paint_screen)( vga_start, 0, 0, bpl, screen_split );
+2160a2202
 >                         vga_paint_split_area = 1;
-2161a2179
+2161a2204
 >                         vga_paint_split_area = 0;
-2171a2190
->                 current_paint_alignment = get_screen_start() & 3;
-2172a2192,2193
+2169c2212
+<                 next = search_video_copy(0,screen_split,get_screen_start()>>2);
+---
+>                 next = search_video_copy(0,screen_split,vga_start>>2);
+2171a2215
+>                 current_paint_alignment = vga_start & 3;
+2172a2217,2218
 >                 current_paint_alignment = 0;
 >                 vga_paint_split_area = 1;
-2173a2195
+2173a2220
 >                 vga_paint_split_area = 0;
-3822a3845,3861
+3822a3870,3886
 > #ifdef V7VGA
 >         /*
 >          * set_framebuffer_vesa_mode() already installed vesa_update(), the
