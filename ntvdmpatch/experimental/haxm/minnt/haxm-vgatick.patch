@@ -2,7 +2,7 @@
 +++ nt\private\mvdm\softpc.new\base\video\ega_prts.c
 340a341
 >         #include        "video.h"        /* vd_video_mode (getVramPlanarTrap) */
-2346a2348,2442
+2346a2348,2452
 > /* Per-plane rendering detector for the WHP VRAM sync (sas.c).  Set once the
 >  * guest selects a strict SUBSET of planes via the Map-Mask (e.g. DOOM's Mode-Y
 >  * blit cycling 0x01/0x02/0x04/0x08) -- that is the case where a shadow-diff
@@ -12,7 +12,17 @@
 >  * shadow-diff (preserving VRAM read-back).  Reset on a sequencer memory-mode
 >  * change (mode switch). */
 > static int g_vram_perplane = 0;
-> int  getVramPerPlane(void)   { return g_vram_perplane; }
+> /* Only meaningful for the A0000-mapped EGA/VGA modes.  The CGA/MDA modes
+>  * (regen at B0000/B8000) are odd/even with a BIOS Map-Mask of 0x03/0x01,
+>  * which would trip the detector, yet each aperture byte belongs to one
+>  * plane there -- and self-heal treats 0xFF as "consumed", so their white
+>  * 0xFF bytes never reached the display (Spy vs. Spy snow garbled on
+>  * WHP/HAXM).  Test gvi_pc_low_regen: the graphics_controller in this file
+>  * is the EGA copy, stale in VGA mode (vga_prts.c owns the live one). */
+> int  getVramPerPlane(void)
+> {
+>     return g_vram_perplane && gvi_pc_low_regen < 0xB0000;
+> }
 > void resetVramPerPlane(void) { g_vram_perplane = 0; }
 > 
 > /* HAXM flat-read VRAM aperture: set when Read-Map-Select changes so the HAXM
@@ -98,19 +108,19 @@
 >         g_vram_perplane = 1;
 > }
 > 
-2360a2457,2458
+2360a2467,2468
 >     noteMapMaskValue(value);   /* per-plane detector (see noteMapMaskValue) */
 > 
-2407a2506
+2407a2516
 >     g_vram_perplane = 0;    /* mode (re)programmed -> re-evaluate plane usage */
-2924a3024,3029
+2924a3034,3039
 >     /* HAXM flat-read aperture: the flat backing mirrors a single (read-map)
 >      * plane, so a Read-Map-Select change invalidates it -- the HAXM sync
 >      * re-derives the backing from the newly selected plane.  Harmless no-op for
 >      * the WHP/CCPU backends and when HAXM_VRAM_FLATREAD is off. */
 >     g_vram_backing_stale = 1;
 > 
-2937c3042,3051
+2937c3052,3061
 <     if (graphics_controller.mode.as_bfld.write_mode != new_mode.as_bfld.write_mode)
 ---
 >     /* Re-sync if EITHER the register OR the fast state (EGA_CPU.write_mode, which
@@ -123,7 +133,7 @@
 >      * (vertical stripes). */
 >     if (graphics_controller.mode.as_bfld.write_mode != new_mode.as_bfld.write_mode
 >         || EGA_CPU.write_mode != new_mode.as_bfld.write_mode)
-3451,3472d3564
+3451,3472d3574
 < 
 <     /*
 <      * The whole of this routine has been nicked from the cga without modification
@@ -146,7 +156,7 @@
 < 
 <     static int s_lengths[] = { 8, 18, 8, 6};
 < 
-3474,3492c3566
+3474,3492c3576
 <      * Status register, simulated adapter has
 <      *
 <      *  bit                     setting
@@ -168,7 +178,7 @@
 <      *
 ---
 >      * Wall-clock-driven VGA Input Status Register 1 (port 3DAh / 3BAh).
-3494,3495c3568,3571
+3494,3495c3578,3581
 <      *    -------------  -   -                           ------------------
 <      * DE             |__||__||__ ... about 180         _|
 ---
@@ -176,7 +186,7 @@
 >      *   bit 0 : DE  -- Display Enable.  '1' during active scan, '0' in blanking.
 >      *   bit 3 : VS  -- Vertical Sync.   '1' during the vertical retrace pulse.
 >      *   bits 4-7   : reserved, always read as 1.
-3497c3573,3580
+3497c3583,3590
 <      *State|--- 0 ----|-------------- 1 -----------------|-- 3 --|-- 4 --|
 ---
 >      * Real-VGA timings we approximate:
@@ -187,7 +197,7 @@
 >      *     line-by-line at ~31.5 kHz, so guests doing many reads per "line"
 >      *     see a fast oscillation -- we mimic that by toggling DE every read
 >      *     while inside the active-scan portion of the frame.
-3499,3506c3582,3590
+3499,3506c3592,3600
 <      * We do this with a 4 state machine. Each state has a count associated
 <      * with it to represent the relative time spent in each state. When this
 <      * count is exhausted the machine moves into the next state. One Inb
@@ -206,11 +216,11 @@
 >      * every tick-paced animation/timing to run slow.  Driving the state
 >      * off wall clock makes the calibration land on real-hardware values
 >      * regardless of host backend.
-3507a3592,3594
+3507a3602,3604
 >      * NOTE: input_status_register_zero.as_bfld.crt_interrupt is the
 >      * SIGNED inverted vsync used by ISR0 (port 3C2h read); keep that
 >      * tracking in sync with what we return here.
-3510c3597,3605
+3510c3607,3615
 <         #ifdef PROD
 ---
 > #define EGA_VS_FRAME_USEC    14286ul   /* 70 Hz frame period */
@@ -222,7 +232,7 @@
 >     half_word de_bit, vs_bit;
 > 
 > #ifdef PROD
-3518,3559c3613,3642
+3518,3559c3623,3652
 <     state_count --;     /* attempt relative 'timings' */
 <     switch (ega_state)
 <     {
@@ -296,7 +306,7 @@
 >     /* Keep ISR0's inverted-vsync mirror in sync (some code checks ISR0
 >      * instead of ISR1). */
 >     input_status_register_zero.as_bfld.crt_interrupt = vs_bit ? 0 : 1;
-3561,3571c3644,3645
+3561,3571c3654,3655
 <     case 2:
 <         if (state_count == 0)
 <         { /* change to next state ? */
@@ -311,7 +321,7 @@
 ---
 >     /* Upper nibble reads 1, bit 1 / bit 2 (light pen) = 0. */
 >     *value = (half_word)(0xF0u | (vs_bit ? 0x08u : 0u) | (de_bit ? 0x01u : 0u));
-3573,3585c3647
+3573,3585c3657
 <     case 3:
 <         if (state_count == 0)
 <         { /* wrap back to first state */
