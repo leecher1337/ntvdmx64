@@ -248,7 +248,7 @@ LONG NumTasks = -1;
 
 void haxmvm_panic(const char *fmt, ...)
 {
-    char ErrMsg[512];
+    char ErrMsg[2048];
     va_list arg;
 
     va_start(arg, fmt);
@@ -2209,6 +2209,100 @@ static void hyperv_dump_sel_descr(const char *tag, WORD sel)
     OutputDebugStringA(buf);
 }
 
+/* Attributes of a well-known BUILTIN group (S-1-5-32-rid) in our token:
+ * "enabled", "deny-only", "disabled" or "not in token". */
+static const char *whp_diag_group(PTOKEN_GROUPS tg, DWORD rid)
+{
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    PSID sid = NULL;
+    const char *res = "not in token";
+    DWORD i;
+
+    if (tg == NULL)
+        return "unknown";
+    if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, rid,
+                                  0, 0, 0, 0, 0, 0, &sid))
+        return "unknown";
+    for (i = 0; i < tg->GroupCount; i++) {
+        if (EqualSid(tg->Groups[i].Sid, sid)) {
+            DWORD a = tg->Groups[i].Attributes;
+            res = (a & SE_GROUP_USE_FOR_DENY_ONLY) ? "deny-only" :
+                  (a & SE_GROUP_ENABLED) ? "enabled" : "disabled";
+            break;
+        }
+    }
+    FreeSid(sid);
+    return res;
+}
+
+/* Facts for the WHvCreatePartition failure dialog, so a screenshot tells
+ * permission problems, a wrong wrapper DLL and a missing hypervisor apart. */
+static void whp_create_diag(char *out, int cb)
+{
+    char wrap[MAX_PATH], l64[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    DWORD wrapSize = 0, len, elev = 0, elevType = 0;
+    HANDLE hTok = NULL;
+    PTOKEN_GROUPS tg = NULL;
+    HMODULE hL64;
+    const char *ws;
+    WHV_CAPABILITY cap;
+    UINT32 written = 0;
+    HRESULT hrCap;
+
+    wrap[0] = l64[0] = 0;
+    if (!g_whp.hPlatform || !GetModuleFileNameA(g_whp.hPlatform, wrap, sizeof(wrap)))
+        lstrcpyA(wrap, "?");
+    if (GetFileAttributesExA(wrap, GetFileExInfoStandard, &fa))
+        wrapSize = fa.nFileSizeLow;
+    hL64 = GetModuleHandleA("Load64bitDll.dll");
+    if (!hL64 || !GetModuleFileNameA(hL64, l64, sizeof(l64)))
+        lstrcpyA(l64, "not loaded");
+    ws = whp_api_wrapper_status();
+
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+        GetTokenInformation(hTok, (TOKEN_INFORMATION_CLASS)20 /* TokenElevation */,
+                            &elev, sizeof(elev), &len);
+        GetTokenInformation(hTok, (TOKEN_INFORMATION_CLASS)18 /* TokenElevationType */,
+                            &elevType, sizeof(elevType), &len);
+        len = 0;
+        GetTokenInformation(hTok, TokenGroups, NULL, 0, &len);
+        if (len && (tg = (PTOKEN_GROUPS)LocalAlloc(LMEM_FIXED, len)) != NULL &&
+            !GetTokenInformation(hTok, TokenGroups, tg, len, &len)) {
+            LocalFree(tg);
+            tg = NULL;
+        }
+    }
+
+    /* Known to read FALSE through the 32-bit wrapper even when WHP works,
+     * so it is only reported, never acted upon. */
+    memset(&cap, 0, sizeof(cap));
+    hrCap = WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &cap, sizeof(cap), &written);
+
+    _snprintf(out, cb,
+              "Wrapper: %s (%lu bytes)%s%s\n"
+              "Load64bitDll: %s\n"
+              "Token: elevated=%s, type=%s\n"
+              "Hyper-V Administrators (S-1-5-32-578): %s\n"
+              "Administrators (S-1-5-32-544): %s\n"
+              "WHvGetCapability(HypervisorPresent): hr=0x%08X present=%u\n",
+              wrap, wrapSize, ws ? ", wrapper reports: " : "", ws ? ws : "",
+              l64,
+              elev ? "yes" : "no",
+              elevType == 1 ? "default (UAC off or standard user)" :
+              elevType == 2 ? "full" : elevType == 3 ? "limited (UAC filtered)" : "?",
+              whp_diag_group(tg, 578),
+              whp_diag_group(tg, DOMAIN_ALIAS_RID_ADMINS),
+              (unsigned)hrCap, (unsigned)cap.HypervisorPresent);
+    out[cb - 1] = 0;
+    if (tg)
+        LocalFree(tg);
+    if (hTok)
+        CloseHandle(hTok);
+    OutputDebugStringA("NTVDM: WHvCreatePartition failed\n");
+    OutputDebugStringA(out);
+}
+
 void hypervvm_init(void)
 {
     static BOOL bInitialized = FALSE;
@@ -2265,37 +2359,29 @@ void hypervvm_init(void)
 
     hr = WHvCreatePartition(&g_Partition);
     if (FAILED(hr)) {
-        /* STATUS_HV_NOT_PRESENT (0xC0351000) from the hypervisor partition
-         * manager has two flavours: the hypervisor genuinely isn't running,
-         * OR (much more commonly) it IS running but this process lacks the
-         * permission to create a partition.  The kernel gives the same code
-         * either way.  Detect via the side test "did 16-bit launches work
-         * before in an elevated cmd?" -- but we can't do that here, so we
-         * tell the user both possibilities, with the easy fix first. */
+        char diag[1024];
+
+        whp_create_diag(diag, sizeof(diag));
+        /* STATUS_HV_NOT_PRESENT (0xC0351000) has two flavours: the
+         * hypervisor genuinely isn't running, or it is running but this
+         * process may not create a partition.  The diagnostics (token
+         * elevation, Hyper-V Administrators membership, loaded wrapper)
+         * tell them apart. */
         if ((unsigned)hr == 0xC0351000u) {
             haxmvm_panic(
                 "WHvCreatePartition returned STATUS_HV_NOT_PRESENT "
                 "(0xC0351000).\n\n"
-                "This almost always means the current user doesn't have "
-                "permission to create a Hyper-V partition.  Two ways to "
-                "fix it (pick one):\n\n"
-                "  1) Run \"Setup-HyperV-User.cmd\" once (shipped next to "
-                "NTVDMx64), then log out and back in.  It adds your user "
-                "to the local \"Hyper-V Administrators\" group via its "
-                "well-known SID, so it works on every Windows language.\n\n"
-                "  2) Or always launch the parent shell (cmd.exe / "
-                "Explorer / shortcut) elevated -- the kernel will then "
-                "hand NTVDMx64 a high-integrity token.\n\n"
-                "If neither helps, the Hyper-V hypervisor isn't actually "
-                "running: enable both 'Hyper-V Hypervisor' and 'Windows "
-                "Hypervisor Platform' optional features and reboot.");
+                "Either this user may not create a Hyper-V partition -- run "
+                "\"Setup-HyperV-User.cmd\" once and log off/on, or start the "
+                "shell elevated -- or the hypervisor isn't running: enable "
+                "'Hyper-V Hypervisor' and 'Windows Hypervisor Platform' and "
+                "reboot.\n\nDiagnostics:\n%s", diag);
         } else {
             haxmvm_panic("WHvCreatePartition failed (0x%08X).\n\n"
-                         "If this looks like 0x80370301 / 0x80370302, the "
-                         "Hyper-V hypervisor isn't running on this host.  "
-                         "Enable both 'Hyper-V Hypervisor' and 'Windows "
-                         "Hypervisor Platform' optional features and "
-                         "reboot.", hr);
+                         "0x80370301 / 0x80370302: the Hyper-V hypervisor "
+                         "isn't running; enable 'Hyper-V Hypervisor' and "
+                         "'Windows Hypervisor Platform' and reboot.\n\n"
+                         "Diagnostics:\n%s", hr, diag);
         }
     }
 
