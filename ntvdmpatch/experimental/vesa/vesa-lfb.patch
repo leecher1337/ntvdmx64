@@ -348,6 +348,67 @@
 >                 update_routine = vesa_update;
 >         }
 > #endif /* V7VGA */
+5943a6008,6053
+> 
+> #if defined(NTVDM) && !defined(NEC_98)
+> /*
+>  * Graphical text.  The console shows a text mode in its own font, which is
+>  * useless when the glyphs are the picture: programs that shrink the cell
+>  * below 8 scan lines and load their own font (Warajevo's 8x1 attribute
+>  * cells in Dizzy, the 160x100 16-colour trick).  Such a mode is painted
+>  * into the graphics buffer instead, glyph by glyph, by the host paint
+>  * routine (nt_vga_gfx_text).  NTVDM_GFXTEXT=0 never, =2 every VGA text
+>  * mode, otherwise automatic.
+>  */
+> #include <stdlib.h>
+> 
+> GLOBAL int vga_text_wants_gfx(void)
+> {
+>     static int env = -1;
+>     char *e;
+> 
+>     if (env < 0) {
+>         e = host_getenv("NTVDM_GFXTEXT");
+>         env = (e && e[0] >= '0' && e[0] <= '2') ? e[0] - '0' : 1;
+>     }
+>     if (env == 0 || video_adapter != VGA || !is_it_text())
+>         return 0;
+>     return env == 2 || get_char_height() < 8;
+> }
+> 
+> /* Update routine for graphical text: repaint the whole frame when anything
+>  * was written and, as a safety net for changes that mark nothing (font
+>  * reloads, attribute palette tricks), on every 16th tick. */
+> GLOBAL void vga_gfx_text_update(void)
+> {
+>     static int tick = 0;
+> 
+>     if (get_display_disabled())
+>         return;
+>     if (getVideodirty_total() == 0 && (++tick & 15) != 0)
+>         return;
+>     tick = 0;
+>     host_start_update();
+>     (*paint_screen)(get_screen_start(), 0, 0, get_chars_per_line(),
+>                     get_screen_height());
+>     clear_dirty();
+>     host_end_update();
+> }
+> #endif /* NTVDM && !NEC_98 */
+--- NT4\private\mvdm\softpc.new\base\video\vga_mode.c
++++ nt\private\mvdm\softpc.new\base\video\vga_mode.c
+194a195,198
+> #ifdef NTVDM
+> IMPORT	int	vga_text_wants_gfx(void);	/* gfx_updt.c: graphical text */
+> IMPORT	void	vga_gfx_text_update(void);
+> #endif /* NTVDM */
+569a574,579
+> 
+> #ifdef NTVDM
+> 	/* text the console cannot show: graphical text (gfx_updt.c) */
+> 	if (vga_text_wants_gfx())
+> 		set_gfx_update_routines(vga_gfx_text_update, SIMPLE_MARKING, NO_SCROLL);
+> #endif /* NTVDM */
 --- NT4\private\mvdm\softpc.new\base\video\v7_video.c
 +++ nt\private\mvdm\softpc.new\base\video\v7_video.c
 298c298,305
@@ -578,17 +639,23 @@
 > #ifdef V7VGA
 > #include "vesa.h"
 > #endif /* V7VGA */
-452a457,460
+120a125,129
+> #ifndef NEC_98
+> BOOL            nt_gfx_text = FALSE;   /* text mode painted as graphics */
+> extern int  vga_text_wants_gfx(void);   /* gfx_updt.c */
+> extern void nt_vga_gfx_text(int, int, int, int, int);   /* nt_vga.c */
+> #endif /* !NEC_98 */
+452a462,465
 > void nt_invalidate_dibits_drain(void);
 > static void nt_vlt_reset(void);
 > static void set_the_vlt_tick(void);
 > BOOL nt_palette_apply_async(HANDLE buf, HPALETTE pal);
-668a677,678
+668a682,683
 >                 /* no queued palette/invalidate may touch it from here on */
 >                 nt_invalidate_dibits_drain();
-698a709
+698a714
 >                 nt_vlt_reset();
-1024a1036,1234
+1024a1041,1239
 > /*
 >  * Is a VBE 2.0 linear-frame-buffer mode on the screen right now?
 >  *
@@ -788,14 +855,14 @@
 > 
 > extern int vga_display_paint_held(void);   /* vga_prts.c: panning for a new start may follow */
 > 
-1026a1237,1238
+1026a1242,1243
 >     if (vga_display_paint_held())
 >         return;
-1084c1296
+1084c1301
 <                     set_the_vlt();
 ---
 >                     set_the_vlt_tick();
-1675c1887,1897
+1675c1892,1902
 <                 if (get_seq_chain4_mode() && get_chain4_mode())
 ---
 >                 /*
@@ -809,7 +876,21 @@
 >                  */
 >                 if (vesa_painting_enabled ||
 >                     (get_seq_chain4_mode() && get_chain4_mode()))
-2091a2314,2359
+1742a1970,1982
+> #ifndef NEC_98
+>     /* A text mode the console cannot show (tiny cells, own font) is
+>      * painted as graphics, glyph by glyph: see vga_text_wants_gfx(). */
+>     nt_gfx_text = FALSE;
+>     if (vga_text_wants_gfx())   /* any mode: CVIDC may pick EGA_HI for it */
+>     {
+>         sc.ModeType = GRAPHICS;
+>         paint_screen = nt_vga_gfx_text;
+>         nt_init_vga_hi_graph();
+>         nt_gfx_text = TRUE;
+>     }
+> #endif /* !NEC_98 */
+> 
+2091a2332,2377
 > /*
 >  * Palette apply cache.
 >  *
@@ -856,9 +937,9 @@
 >     vlt_may_skip = FALSE;
 > }
 > 
-2133a2402
+2133a2420
 >     BOOL vlt_same = FALSE;
-2157c2426,2431
+2157c2444,2449
 <             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 ---
 >             vlt_same = nt_vlt_unchanged(vga_color);
@@ -867,7 +948,12 @@
 >                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 >                 nt_vlt_remember(vga_color);
 >             }
-2215c2489,2494
+2200c2492,2493
+<                 if ((sc.ModeType == GRAPHICS) && (bg_col_mask == 0x70))
+---
+>                 if ((sc.ModeType == GRAPHICS) && (bg_col_mask == 0x70) &&
+>                     !nt_gfx_text)   /* graphical text: real attributes */
+2215c2508,2513
 <             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 ---
 >             vlt_same = nt_vlt_unchanged(vga_color);
@@ -876,14 +962,14 @@
 >                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 >                 nt_vlt_remember(vga_color);
 >             }
-2284c2563,2566
+2284c2582,2585
 <     if (sc.ScreenBufHandle)             // only sensible in gfx context
 ---
 >     if (sc.ScreenBufHandle && !vlt_same && vlt_may_skip
 >         && nt_palette_apply_async(sc.ScreenBufHandle, sc.ColPalette))
 >         ;                               // the paint tick's: queued
 >     else if (sc.ScreenBufHandle && !vlt_same) // only sensible in gfx context
-2709a2992
+2709a3011
 >         nt_vlt_reset();
 --- NT4\private\mvdm\softpc.new\host\src\nt_msscs.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_msscs.c
@@ -921,49 +1007,145 @@
 > #include "vesa.h"
 > #endif /* V7VGA */
 > 
-58a65,66
+55a62,156
+> /*:::::::::::: Graphical text (tiny character cells, user font) ::::::::::::*/
+> /*::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::*/
+> 
+> /* Paints the whole text frame into the 8bpp DIB, each pixel the 4-bit
+>  * attribute colour (set_the_vlt maps it through the attribute palette and
+>  * the DAC).  Cells are 8 dots wide (no 9th dot); the glyph comes from plane
+>  * 2, 32 bytes per character, map A or B by attribute bit 3; scan lines
+>  * follow the character height and double scanning.  The frame is stretched
+>  * nearest-neighbour onto the window (40-column doubling, window scale).
+>  * Of the paint arguments only height (frame scan lines) is used: it
+>  * always repaints all.  Not shown: cursor, blinking, 9th dot, preset
+>  * row scan, split screen. */
+> extern half_word bg_col_mask;    /* cga.c: 0x70 blink, 0xf0 16 backgrounds */
+> 
+> #define GT_MAX_W 2048
+> 
+> void nt_vga_gfx_text(int offset, int screen_x, int screen_y,
+>                      int width, int height)
+> {
+>     static unsigned char srcline[GT_MAX_W];
+>     static int           xmap[GT_MAX_W];
+>     unsigned char  *planes = EGA_planes;  /* 4-byte interleaved planes */
+>     unsigned char  *dest, *cell, glyph, fg, bg;
+>     unsigned char   bgmask = (unsigned char)((bg_col_mask == 0x70) ? 7 : 15);
+>     int  cols  = get_chars_per_line();
+>     int  cpl   = get_offset_per_line() >> 1;   /* cells per row (chained) */
+>     int  ch    = get_char_height();
+>     int  pph   = get_pc_pix_height();
+>     int  src_h = height;                       /* frame scan lines */
+>     int  start = get_screen_start();
+>     int  font_a, font_b, font, src_w, dst_w, dst_h, bpl;
+>     int  x, y, c, sy, line, last_line, k, bit;
+>     SMALL_RECT rect;
+> 
+>     if (sc.ScreenBufHandle == (HANDLE)NULL)
+>         return;
+> 
+>     src_w = cols * 8;
+>     dst_w = sc.PC_W_Width;
+>     dst_h = sc.PC_W_Height;
+>     if (cols <= 0 || ch <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+>         return;
+>     if (src_w > GT_MAX_W) src_w = GT_MAX_W;
+>     if (dst_w > GT_MAX_W) dst_w = GT_MAX_W;
+>     if (pph <= 0) pph = 1;
+> 
+>     /* VGA font maps: 0-3 at 0/16/32/48K, 4-7 at 8/24/40/56K */
+>     k = get_prim_font_index();
+>     font_a = ((k & 3) << 14) | ((k & 4) << 11);
+>     k = get_sec_font_index();
+>     font_b = ((k & 3) << 14) | ((k & 4) << 11);
+> 
+>     for (x = 0; x < dst_w; x++)
+>         xmap[x] = (int)(((long)x * src_w) / dst_w);
+> 
+>     bpl = BYTES_PER_SCANLINE(sc.ConsoleBufInfo.lpBitMapInfo);
+> 
+>     GrabMutex(sc.ConsoleBufInfo.hMutex);
+> 
+>     last_line = -1;
+>     for (y = 0; y < dst_h; y++)
+>     {
+>         sy   = (int)(((long)y * src_h) / dst_h);
+>         line = sy / pph;
+>         if (line != last_line)
+>         {
+>             /* expand one scan line of the text frame into srcline */
+>             last_line = line;
+>             for (c = 0; c < cols && c * 8 < src_w; c++)
+>             {
+>                 cell  = planes + (((start + (line / ch) * cpl + c) & 0xffff) << 2);
+>                 fg    = (unsigned char)(cell[1] & 0x0f);
+>                 bg    = (unsigned char)((cell[1] >> 4) & bgmask);
+>                 font  = (cell[1] & 8) ? font_a : font_b;
+>                 glyph = planes[(((font + cell[0] * 32 + line % ch) & 0xffff) << 2) + 2];
+>                 for (bit = 0; bit < 8; bit++)
+>                     srcline[c * 8 + bit] =
+>                         (unsigned char)((glyph & (0x80 >> bit)) ? fg : bg);
+>             }
+>         }
+>         dest = (unsigned char *)sc.ConsoleBufInfo.lpBitMap + y * bpl;
+>         for (x = 0; x < dst_w; x++)
+>             dest[x] = srcline[xmap[x]];
+>     }
+> 
+>     RelMutex(sc.ConsoleBufInfo.hMutex);
+> 
+>     rect.Left   = 0;
+>     rect.Top    = 0;
+>     rect.Right  = (SHORT)(dst_w - 1);
+>     rect.Bottom = (SHORT)(dst_h - 1);
+>     nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
+> }
+> 
+> /*::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::*/
+58a160,161
 > extern int vga_get_pel_shift_256(void);   /* vga_prts.c: 256-colour pel panning */
 > 
-111c119
+111c214
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 >     ref_data_ptr = &EGA_plane0123[offset + vga_get_pel_shift_256()];
-210c218
+210c313
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 >     ref_data_ptr = &EGA_plane0123[offset + vga_get_pel_shift_256()];
-327c335
+327c430
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 >     ref_data_ptr = &EGA_plane0123[offset + vga_get_pel_shift_256()];
-465c473,474
+465c568,569
 <     ref_p0 = (ULONG *) get_regen_ptr(0, offset << 2);
 ---
 >     ref_p0 = (ULONG *) ((UTINY *) get_regen_ptr(0, offset << 2) +
 >                         vga_get_pel_shift_256());
-590c599,600
+590c694,695
 <     ref_p0 = (ULONG *) get_regen_ptr(0, offset << 2);
 ---
 >     ref_p0 = (ULONG *) ((UTINY *) get_regen_ptr(0, offset << 2) +
 >                         vga_get_pel_shift_256());
-724c734,735
+724c829,830
 <     ref_p0 = (ULONG *) get_regen_ptr(0, offset << 2);
 ---
 >     ref_p0 = (ULONG *) ((UTINY *) get_regen_ptr(0, offset << 2) +
 >                         vga_get_pel_shift_256());
-861c872
+861c967
 <     ref_p0 = get_regen_ptr(0, offset << 2);
 ---
 >     ref_p0 = get_regen_ptr(0, offset << 2) + vga_get_pel_shift_256();
-975c986
+975c1081
 <     ref_p0 = get_regen_ptr(0, offset << 2);
 ---
 >     ref_p0 = get_regen_ptr(0, offset << 2) + vga_get_pel_shift_256();
-1134c1145
+1134c1240
 <     ref_p0 = get_regen_ptr(0, offset << 2);
 ---
 >     ref_p0 = get_regen_ptr(0, offset << 2) + vga_get_pel_shift_256();
-1320a1332,1357
+1320a1427,1452
 > /*
 >  * Source of the displayed bytes for the V7 256-colour paint routines.
 >  *
@@ -990,60 +1172,60 @@
 >     return &EGA_plane0123[offset];
 > }
 > 
-1330a1368
+1330a1463
 >     int source_bpl;
-1364c1402,1404
+1364c1497,1499
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 > 
 >     ref_data_ptr = v7vga_source(offset, &source_bpl);
 > 
-1377,1378c1417
+1377,1378c1512
 <         for(i = 0; i < width; i++)
 <             *dest_ptr++ = *data_ptr++;
 ---
 >         memcpy(dest_ptr, data_ptr, width);
-1381c1420
+1381c1515
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
-1393a1433
+1393a1528
 >     /* conhost repaint costs ~1 ms per call; let the invalidate thread make it */
-1395,1398c1435
+1395,1398c1530
 <         if (!InvalidateConsoleDIBits(sc.ScreenBufHandle, &rect))
 <                 assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
 <                          GetLastError() );
 <         //DisplayErrorTerm(EHS_FUNC_FAILED,GetLastError(),__FILE__,__LINE__);
 ---
 >         nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
-1416a1454
+1416a1549
 >     int source_bpl;
-1451,1452c1489,1490
+1451,1452c1584,1585
 <     ref_data_ptr = (unsigned char *) &EGA_plane0123[offset] +
 <                    (height - 1) * get_offset_per_line();
 ---
 >     ref_data_ptr = v7vga_source(offset, &source_bpl) +
 >                    (height - 1) * source_bpl;
-1502c1540
+1502c1635
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
-1525a1564
+1525a1659
 >     /* conhost repaint costs ~1 ms per call; let the invalidate thread make it */
-1527,1530c1566
+1527,1530c1661
 <         if (!InvalidateConsoleDIBits(sc.ScreenBufHandle, &rect))
 <                 assert1( NO, "VDM: InvalidateConsoleDIBits() error:%#x",
 <                          GetLastError() );
 <         //DisplayErrorTerm(EHS_FUNC_FAILED,GetLastError(),__FILE__,__LINE__);
 ---
 >         nt_invalidate_dibits_async(sc.ScreenBufHandle, &rect);
-1546a1583
+1546a1678
 >     int source_bpl;
-1580c1617
+1580c1712
 <     ref_data_ptr = &EGA_plane0123[offset];
 ---
 >     ref_data_ptr = v7vga_source(offset, &source_bpl);
-1601c1638
+1601c1733
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
