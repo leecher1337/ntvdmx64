@@ -232,6 +232,11 @@ DWORD         g_cpu_simulate_tid = 0;
  * (SkyRoads, Wolf3D) and fast PIT rates (BLOOD 961 Hz) run better untimed. */
 #define HAXM_DELAYED_IRQ_POLL 1
 #define HAXM_DELAYED_IRQ_MIN_COUNT (1193182UL / 400)
+/* Real-mode guests: timed only for a slow reprogrammed PIT (above the 18.2 Hz
+ * default, at most ~100 Hz), as on WHP (WHP_RM_PACED_MIN_COUNT): Tubular
+ * Worlds runs a whole frame per IRQ0 and re-arms the PIT from the handler, so
+ * the untimed heartbeat burst collapsed to one frame per 55 ms. */
+#define HAXM_RM_PACED_MIN_COUNT (1193182UL / 100)
 #if HAXM_DELAYED_IRQ_POLL
 extern volatile ULONG g_DelayIrqPollMode;               /* nt_eoi.c */
 extern void host_DelayHwInterruptPoll(void);            /* nt_eoi.c */
@@ -2114,8 +2119,12 @@ Return Value:
         DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL);
 #if HAXM_DELAYED_IRQ_POLL
         /* see HAXM_DELAYED_IRQ_POLL: PM guests at PIT <= ~400 Hz only */
-        g_DelayIrqPollMode = haxm_guest_in_pm() &&
-                             GetTimer0InitialCount() >= HAXM_DELAYED_IRQ_MIN_COUNT;
+        {
+            unsigned long pit0 = GetTimer0InitialCount();
+            g_DelayIrqPollMode =
+                (haxm_guest_in_pm() && pit0 >= HAXM_DELAYED_IRQ_MIN_COUNT) ||
+                (pit0 >= HAXM_RM_PACED_MIN_COUNT && pit0 < 65536 && pit0 != 0);
+        }
 #endif
 
 #if DBG
