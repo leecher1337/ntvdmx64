@@ -104,7 +104,7 @@
 > #endif /* HAXM */
 > #endif
 > 
-677a781,813
+677a781,818
 >      * Prefer the line that most recently *successfully* asserted
 >      * (ica_interrupt_cpu got past the gate and called host_set_hw_int).
 >      * This honours temporal order across raise/intack and closes a race
@@ -125,7 +125,12 @@
 >         g_ica_raised_line[adapter] = -1;    /* consume the hint */
 >         if (raised >= 0 && raised < 8) {
 >             IU8 rbit = (IU8)(1U << raised);
->             IU8 isr_higher = (IU8)(asp->ica_isr & (rbit - 1));
+>             /* blocked by an in-service line of the SAME or higher priority:
+>              * "rbit - 1" missed the raised line itself, so a re-raised IRQ0
+>              * was accepted while the previous one was still in service --
+>              * a handler that runs STI before its EOI then re-entered itself
+>              * until the stack wrapped (Tubular Worlds on HAXM). */
+>             IU8 isr_higher = (IU8)(asp->ica_isr & ((rbit << 1) - 1));
 >             if ((asp->ica_irr & rbit)
 >                 && !(asp->ica_imr & rbit)
 >                 && !isr_higher) {
@@ -138,7 +143,7 @@
 > #endif
 > 
 >     /*
-705c841,867
+705c846,872
 <     else
 ---
 > #if defined(HAXM)   /* label only referenced by the HAXM/WHP raised-line goto above */
@@ -168,11 +173,11 @@
 >     }
 > #endif
 > #endif
-726a889,891
+726a894,896
 > #if defined(HAXM)
 >             g_ica_irr_since[adapter][line1] = 0;
 > #endif
-785a951,958
+785a956,963
 >     /* Remember which line just *successfully* escalated to host_set_hw_int.
 >      * ica_accept will prefer this over scan_irr priority to close the
 >      * race-window where another thread sets a higher-priority IRR bit
@@ -181,15 +186,15 @@
 > #if defined(HAXM)   /* HAXM/WHP builds only (WHP = HAXM && HYPERV); CCPU excluded */
 >     g_ica_raised_line[adapter] = (IS32)line;
 > #endif
-1416a1590,1592
+1416a1595,1597
 > #if defined(HAXM)
 >         g_ica_irr_since[adapter][line_no] = ica_qpc();
 > #endif
-2219a2396,2398
+2219a2401,2403
 > #if defined(HAXM)
 >     g_ica_raised_line[ICA_MASTER] = -1;
 > #endif
-2306a2486,2488
+2306a2491,2493
 > #if defined(HAXM)
 >     g_ica_raised_line[ICA_SLAVE] = -1;
 > #endif
