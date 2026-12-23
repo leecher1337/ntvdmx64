@@ -31,3 +31,25 @@
 > 		if(video_copy) haxm_alloc(video_copy, 0x20000);
 > 	}
 > #elif defined(MONITOR)
+--- NT4\private\mvdm\softpc.new\host\src\nt_fulsc.c
++++ nt\private\mvdm\softpc.new\host\src\nt_fulsc.c
+2653a2654,2672
+> #ifdef HAXM
+>     /* HAXM/WHP: the guest reads the regen from flat RAM, not from the CVIDC
+>      * planes filled above.  Mirror the cells there too, or the BIOS later
+>      * picks up stale (zero) attributes -- e.g. what cmd.exe printed between
+>      * two DOS programs came back as 00 and debug.com typed black on black
+>      * after edit.com.  The next VRAM sync replays them into CVIDC unchanged. */
+>     {
+>         register IU8       *flat = get_byte_addr(gvi_pc_low_regen);
+>         register half_word *pl   = EGA_planes;
+> 
+>         nChars = width * height;
+>         while (nChars--)
+>         {
+>             *flat++ = pl[0];
+>             *flat++ = pl[1];
+>             pl += 4;
+>         }
+>     }
+> #endif /* HAXM */
