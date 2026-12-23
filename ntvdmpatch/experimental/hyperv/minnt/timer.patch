@@ -104,7 +104,7 @@
 > #ifdef HAXM
 >     TimerBatch = n > 0 ? (ULONG)n : 1;
 > #endif
-2167a2266,2274
+2175a2274,2282
 > #ifdef HAXM
 >         /* Timed delays: catch up when behind (see TimerBatch). */
 >         if (g_DelayIrqPollMode)
@@ -114,7 +114,7 @@
 >                                   );
 >         else
 > #endif
-2178a2286,2331
+2186a2294,2339
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -161,9 +161,9 @@
 >                 }
 >             }
 > #else
-2185a2339
+2193a2347
 > #endif
-2298a2453,2462
+2306a2461,2470
 > #ifdef HAXM
 >                             /* Timed delays (WHP): spread this heartbeat's n
 >                              * ticks over 9/10 of the interval, i.e. close to

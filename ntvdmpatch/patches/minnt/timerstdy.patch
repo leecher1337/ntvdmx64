@@ -12,7 +12,17 @@
 ---
 >     if (g_TimerForceIrq0 ||
 >         !getIF() || ((hi != TimerInt1CSeg || lo != TimerInt1COff) && wrap != 0xcf) ||
-2369a2377,2395
+2145a2153,2155
+> /* nt_sound.c: sample clock for PC speaker drivers in a fast IRQ0 handler */
+> extern void HostSpkTimerEoi(unsigned long period);
+> 
+2150a2161,2165
+> #if !defined(NEC_98)
+>     if (CallCount >= 0)
+>         HostSpkTimerEoi(timers[0].initialCount ? timers[0].initialCount : 0x10000);
+> #endif
+> 
+2369a2385,2403
 >             /* Remainder-carry so the average IRQ0 rate is EXACT: plain
 >              * 65536/initialCount floors ~0.7-0.9 ticks every call -> the timer
 >              * ran ~9% slow on all backends (DOOM 140Hz -> 126Hz, SKYROADS
@@ -32,7 +42,7 @@
 >             static unsigned long timer0_frac = 0;
 >             unsigned long wrap0;
 >             host_ica_lock();
-2371c2397,2401
+2371c2405,2409
 <             return 65536/pcu->initialCount;
 ---
 >             timer0_frac += 65536;

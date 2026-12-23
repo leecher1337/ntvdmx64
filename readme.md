@@ -340,10 +340,63 @@ enough for your needs.
 The PC speaker output is choppy and generally inaccurate, I want my PC
 speaker sound back
 ---------------------------------------------------------------------------
-This is not NTVDMx64's fault, it is related to a bad design change in 
-Windows starting with Windows 7.
-It can be solved by installing a proper PC Speaker driver:
+This is caused by a bad design change in Windows starting with Windows 7:
+BEEP.SYS no longer drives the PC speaker via the HAL, but forwards every
+request to the usermode sound agent, which plays a delayed sine wave
+instead. DOS programs that switch the speaker quickly (sound effects,
+music, digitized speech) therefore only produce clicks or nothing at all.
+
+The cleanest solution is to install a proper PC Speaker driver that drives
+the real PC speaker again (also available as signed 64bit driver for
+Windows 7 and above):
 https://www.vogons.org/viewtopic.php?f=46&t=58233
+
+If your machine has no PC speaker connected or you don't want to install
+a driver, NTVDMx64 emulates the PC speaker itself: the speaker signal is
+reconstructed from the emulated timer (PIT channel 2) and port 61h and
+played through your soundcard. This also plays digitized sound like
+RealSound (e.g. Mean Streets) on the CCPU build.
+
+NTVDMx64 selects the output automatically:
+  - Windows XP / Vista: Beep device (HAL beeper)
+  - Windows 7+ with the BeepXP replacement driver from the link above
+    (Microsoft's Beep service stopped, \Device\Beep provided by another
+    driver) or with an XP/Vista BEEP.SYS put back: Beep device
+  - A VDD (e.g. SPKRFIX) registered a beep hook: the VDD gets the requests
+  - Otherwise (stock Windows 7+ BEEP.SYS): emulated speaker via soundcard
+
+DebugView shows the choice when the speaker is used first, e.g.:
+```
+NTVDM: PC speaker uses sampled stream (beep.sys 10.0)
+```
+
+You can override the selection with the following variables, either set
+in the environment before starting the DOS application or as REG_SZ value
+under (the environment takes precedence):
+
+  HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WOW\CpuEnv
+
+```
+NTVDM_SPEAKER=auto     automatic selection (default)
+NTVDM_SPEAKER=stream   always use the emulated speaker via soundcard
+NTVDM_SPEAKER=beep     always use the Beep device (old behaviour)
+NTVDM_SPK_VOLUME=n     volume of the emulated speaker in percent
+                       (default 100, maximum 400)
+```
+
+Digitized sound needs a very fast timer interrupt rate (about 17 kHz for
+RealSound), which the HAXM/WHP builds cannot deliver, so it only plays on
+the CCPU build. Normal speaker sound works on all builds.
+
+For VDD developers: ntvdm.exe exports
+```
+typedef int (WINAPI *PFN_LAZYBEEP)(ULONG Freq, ULONG Duration);
+PFN_LAZYBEEP WINAPI NtvdmSetBeepHook(PFN_LAZYBEEP pfnNew);
+```
+which routes the Beep device requests of the speaker emulation (Duration
+INFINITE = tone on, Freq 0 = off) to pfnNew instead of BEEP.SYS. It
+returns the previous hook, NULL removes it. Registering a hook selects the
+Beep device mode unless NTVDM_SPEAKER=stream is set.
 
 
 I want to run 16bit Windows applications

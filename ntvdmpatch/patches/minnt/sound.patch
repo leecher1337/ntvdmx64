@@ -1,10 +1,870 @@
 --- NT4\private\mvdm\softpc.new\host\src\nt_sound.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sound.c
-107a108,109
+70a71,895
+> #ifndef NEC_98
+> /*
+>  * Sampled PC speaker stream.
+>  *
+>  * Since Windows 7 BEEP.SYS no longer drives the speaker through the HAL but
+>  * hands every request to the user-mode sound agent, which plays a delayed
+>  * sine wave.  Programs that switch the speaker quickly (sound effects,
+>  * delay loops on PIT channel 2 like Dizzy's AdLib driver, digitized sound)
+>  * then turn into clicks or nothing at all.  Instead the speaker is rebuilt
+>  * here like DOSBox does: every change of PIT channel 2's output waveform
+>  * (host_timer2_waveform) and of port 61h bit 1 (HostPpiState) is logged
+>  * with a PIT clock time stamp, and a thread reconstructs the signal
+>  * "bit1 AND OUT2", averages it over each output sample (so PWM carriers
+>  * above hearing range give the intended level), removes DC and plays it
+>  * through waveOut.
+>  *
+>  * The beep device stays in use when it still reaches the HAL beeper: on
+>  * Windows before 7, with an XP/Vista BEEP.SYS put back, or when a VDD such
+>  * as SPKRFIX registers a replacement through NtvdmSetBeepHook().
+>  *
+>  * Settings (process environment, else the CpuEnv registry key):
+>  *   NTVDM_SPEAKER=auto|stream|beep   (default auto, see above)
+>  *   NTVDM_SPK_VOLUME=n               percent, default 100
+>  */
+> #include <stdlib.h>
+> #include <mmsystem.h>
+> #undef PlaySound                /* mmsystem.h macro; this file has its own */
+> 
+> typedef int (WINAPI *PFN_LAZYBEEP)(ULONG Freq, ULONG Duration);
+> 
+> #define SPK_MODE_UNDECIDED  0
+> #define SPK_MODE_BEEP       1
+> #define SPK_MODE_STREAM     2
+> 
+> #define SPK_PIT_HZ          1193182
+> #define SPK_RATE            44100
+> #define SPK_HDR_SAMPLES     220         /* 5 ms per waveOut header */
+> #define SPK_NUM_HDRS        32
+> #define SPK_LEAD_MS         40          /* output queued ahead of the device */
+> #define SPK_MARGIN_MS       15          /* rendering stays this far behind now */
+> #define SPK_RESYNC_MS       60          /* timeline error that forces a jump */
+> #define SPK_IDLE_CLOSE_MS   5000
+> #define SPK_AMP             9000
+> #define SPK_QSIZE           8192        /* power of 2 */
+> #define SPK_INF             ((ULONGLONG)0x4000000000000000)
+> 
+> typedef struct {
+>     ULONGLONG t0;               /* clock where the phases start */
+>     ULONGLONG first;            /* length of the first phase (SPK_INF) */
+>     ULONGLONG second;           /* length of the second phase (SPK_INF) */
+>     BOOL      firstHi;          /* level of the first phase */
+>     BOOL      repeat;
+>     BOOL      preLevel;         /* level before t0 (counter start delay) */
+> } SPK_WAVE;
+> 
+> typedef struct {
+>     ULONGLONG clk;
+>     SPK_WAVE  w;
+>     BOOL      ppi;
+> } SPK_EVENT;
+> 
+> typedef MMRESULT (WINAPI *SPK_WOOPEN)(LPHWAVEOUT, UINT, LPWAVEFORMATEX, DWORD, DWORD, DWORD);
+> typedef MMRESULT (WINAPI *SPK_WOHDR)(HWAVEOUT, LPWAVEHDR, UINT);
+> typedef MMRESULT (WINAPI *SPK_WODEV)(HWAVEOUT);
+> typedef MMRESULT (WINAPI *SPK_WOPOS)(HWAVEOUT, LPMMTIME, UINT);
+> typedef MMRESULT (WINAPI *SPK_TIMEPER)(UINT);
+> 
+> static PFN_LAZYBEEP     SpkBeepHook = NULL;
+> static int              SpkMode = SPK_MODE_UNDECIDED;
+> static LONG             SpkAmp = SPK_AMP;
+> 
+> /* shared between the CPU thread and the renderer, SpkLock */
+> static BOOL             SpkLockInit = FALSE;
+> static CRITICAL_SECTION SpkLock;
+> static SPK_EVENT        SpkQ[SPK_QSIZE];
+> static ULONG            SpkHead = 0, SpkTail = 0;
+> static BOOL             SpkResync = TRUE;
+> static BOOL             SpkWantOpen = FALSE;
+> static SPK_WAVE         SpkSnapW;           /* current state, CPU thread */
+> static BOOL             SpkSnapPpi = FALSE;
+> static BOOL             SpkOpen = FALSE;    /* stream playing */
+> 
+> static LARGE_INTEGER    SpkQpf;
+> static LONGLONG         SpkQpcBase;
+> static HANDLE           SpkThreadH = NULL;
+> static HANDLE           SpkWake = NULL;
+> static volatile BOOL    SpkExit = FALSE;
+> 
+> /* renderer thread only */
+> static SPK_WAVE         SpkW;
+> static BOOL             SpkPpi = FALSE;
+> static ULONGLONG        SpkPos;             /* render position, clocks << 16 */
+> static ULONGLONG        SpkStep;            /* clocks << 16 per sample */
+> static LONG             SpkXPrev = 0, SpkYPrev = 0;
+> static LONGLONG         SpkLastEvQpc = 0;
+> static HWAVEOUT         SpkWave = NULL;
+> static WAVEHDR          SpkHdr[SPK_NUM_HDRS];
+> static SHORT           *SpkPcm = NULL;
+> static ULONG            SpkHdrIdx = 0, SpkHdrFill = 0;
+> static ULONGLONG        SpkGenerated = 0, SpkSubmitted = 0;
+> static ULONGLONG        SpkDevPos64 = 0;
+> static DWORD            SpkLastPos = 0;
+> static LONGLONG         SpkPosQpc = 0;
+> 
+> static SPK_WOOPEN       SpkWoOpen;
+> static SPK_WOHDR        SpkWoPrepare, SpkWoUnprepare, SpkWoWrite;
+> static SPK_WODEV        SpkWoReset, SpkWoClose;
+> static SPK_WOPOS        SpkWoGetPos;
+> static SPK_TIMEPER      SpkTimeBegin, SpkTimeEnd;
+> 
+> static LONGLONG SpkQpcNow(VOID)
+> {
+>     LARGE_INTEGER t;
+> 
+>     QueryPerformanceCounter(&t);
+>     return t.QuadPart;
+> }
+> 
+> static ULONGLONG SpkQpcToClk(LONGLONG qpc)
+> {
+>     ULONGLONG d = (ULONGLONG)(qpc - SpkQpcBase);
+> 
+>     return (d / SpkQpf.QuadPart) * SPK_PIT_HZ +
+>            ((d % SpkQpf.QuadPart) * SPK_PIT_HZ) / SpkQpf.QuadPart;
+> }
+> 
+> static ULONGLONG SpkSatAdd(ULONGLONG a, ULONGLONG b)
+> {
+>     return (a >= SPK_INF || b >= SPK_INF) ? SPK_INF : a + b;
+> }
+> 
+> /*
+>  * OUT2 level of waveform w at clock t; *pEnd gets the first clock where the
+>  * level may change (> t).
+>  */
+> static BOOL SpkLevel(const SPK_WAVE *w, ULONGLONG t, ULONGLONG *pEnd)
+> {
+>     ULONGLONG d, period, ph;
+> 
+>     if (t < w->t0) {
+>         *pEnd = w->t0;
+>         return w->preLevel;
+>     }
+>     d = t - w->t0;
+>     if (!w->repeat) {
+>         if (d < w->first) {
+>             *pEnd = SpkSatAdd(w->t0, w->first);
+>             return w->firstHi;
+>         }
+>         if (w->second >= SPK_INF || d - w->first < w->second) {
+>             *pEnd = SpkSatAdd(SpkSatAdd(w->t0, w->first), w->second);
+>             return !w->firstHi;
+>         }
+>         *pEnd = SPK_INF;
+>         return w->firstHi;
+>     }
+>     period = w->first + w->second;
+>     if (period == 0) {
+>         *pEnd = SPK_INF;
+>         return TRUE;
+>     }
+>     ph = d % period;
+>     if (ph < w->first) {
+>         *pEnd = t + (w->first - ph);
+>         return w->firstHi;
+>     }
+>     *pEnd = t + (period - ph);
+>     return !w->firstHi;
+> }
+> 
+> /*
+>  * dwCurrentState of an NT service (4 = running), 0 if it can't be queried.
+>  * Only SC_MANAGER_CONNECT / SERVICE_QUERY_STATUS access is needed.
+>  */
+> #define SPK_SVC_RUNNING 4
+> static DWORD SpkServiceState(LPCSTR name)
+> {
+>     typedef LPVOID (WINAPI *OSCM)(LPCSTR, LPCSTR, DWORD);
+>     typedef LPVOID (WINAPI *OSVC)(LPVOID, LPCSTR, DWORD);
+>     typedef BOOL   (WINAPI *QSS)(LPVOID, DWORD *);
+>     typedef BOOL   (WINAPI *CSH)(LPVOID);
+>     HMODULE hAdv = LoadLibraryA("advapi32.dll");
+>     OSCM pOpenScm;
+>     OSVC pOpenSvc;
+>     QSS pQuery;
+>     CSH pClose;
+>     LPVOID hScm, hSvc;
+>     DWORD status[7];                    /* SERVICE_STATUS */
+>     DWORD state = 0;
+> 
+>     if (hAdv == NULL) {
+>         return 0;
+>     }
+>     pOpenScm = (OSCM)GetProcAddress(hAdv, "OpenSCManagerA");
+>     pOpenSvc = (OSVC)GetProcAddress(hAdv, "OpenServiceA");
+>     pQuery = (QSS)GetProcAddress(hAdv, "QueryServiceStatus");
+>     pClose = (CSH)GetProcAddress(hAdv, "CloseServiceHandle");
+>     if (pOpenScm && pOpenSvc && pQuery && pClose &&
+>         (hScm = pOpenScm(NULL, NULL, 0x0001 /* SC_MANAGER_CONNECT */)) != NULL) {
+>         hSvc = pOpenSvc(hScm, name, 0x0004 /* SERVICE_QUERY_STATUS */);
+>         if (hSvc != NULL) {
+>             if (pQuery(hSvc, status)) {
+>                 state = status[1];
+>             }
+>             pClose(hSvc);
+>         }
+>         pClose(hScm);
+>     }
+>     FreeLibrary(hAdv);
+>     return state;
+> }
+> 
+> HANDLE OpenBeepDevice(void);
+> 
+> /*
+>  * TRUE if \Device\Beep still reaches the HAL beeper:
+>  * - Windows before 7, whose BEEP.SYS calls HalMakeBeep,
+>  * - Microsoft's Beep service is not running but \Device\Beep exists: a
+>  *   replacement driver owns it, e.g. BEEPXP.SYS (hal or direct variant,
+>  *   service BeepXP), which restores the PC speaker on x64,
+>  * - an XP/Vista BEEP.SYS (file version < 6.1) was put back.
+>  */
+> static BOOL SpkHalBeeper(char *why, int cbWhy)
+> {
+>     typedef DWORD (WINAPI *GFVISA)(LPCSTR, LPDWORD);
+>     typedef BOOL  (WINAPI *GFVIA)(LPCSTR, DWORD, DWORD, LPVOID);
+>     typedef BOOL  (WINAPI *VQVA)(LPCVOID, LPCSTR, LPVOID *, PUINT);
+>     DWORD v = GetVersion();
+>     char path[MAX_PATH + 40];
+>     HMODULE hVer;
+>     GFVISA pSize;
+>     GFVIA pInfo;
+>     VQVA pQuery;
+>     DWORD cb, dummy, maj, min;
+>     void *buf;
+>     VS_FIXEDFILEINFO *ffi;
+>     UINT len;
+>     BOOL hal = FALSE;
+>     DWORD st;
+>     HANDLE h;
+> 
+>     if (LOBYTE(LOWORD(v)) < 6 || (LOBYTE(LOWORD(v)) == 6 && HIBYTE(LOWORD(v)) == 0)) {
+>         wsprintfA(why, "Windows %u.%u", LOBYTE(LOWORD(v)), HIBYTE(LOWORD(v)));
+>         return TRUE;
+>     }
+>     st = SpkServiceState("Beep");
+>     if (st != 0 && st != SPK_SVC_RUNNING) {
+>         h = OpenBeepDevice();
+>         if (h == NULL || h == INVALID_HANDLE_VALUE) {
+>             wsprintfA(why, "no beep device");
+>             return FALSE;
+>         }
+>         CloseHandle(h);
+>         wsprintfA(why, SpkServiceState("BeepXP") == SPK_SVC_RUNNING ?
+>                   "BeepXP driver" : "replacement beep driver");
+>         return TRUE;
+>     }
+>     wsprintfA(why, "beep.sys version unknown");
+>     cb = GetSystemWindowsDirectoryA(path, MAX_PATH);
+>     if (cb == 0 || cb >= MAX_PATH) {
+>         return FALSE;
+>     }
+>     lstrcatA(path, "\\Sysnative\\drivers\\beep.sys");   /* 32-bit process on x64 */
+>     if (GetFileAttributesA(path) == 0xFFFFFFFF) {
+>         path[cb] = 0;
+>         lstrcatA(path, "\\System32\\drivers\\beep.sys");
+>     }
+>     hVer = LoadLibraryA("version.dll");
+>     if (hVer == NULL) {
+>         return FALSE;
+>     }
+>     pSize = (GFVISA)GetProcAddress(hVer, "GetFileVersionInfoSizeA");
+>     pInfo = (GFVIA)GetProcAddress(hVer, "GetFileVersionInfoA");
+>     pQuery = (VQVA)GetProcAddress(hVer, "VerQueryValueA");
+>     if (pSize && pInfo && pQuery && (cb = pSize(path, &dummy)) != 0 &&
+>         (buf = LocalAlloc(LPTR, cb)) != NULL) {
+>         if (pInfo(path, 0, cb, buf) && pQuery(buf, "\\", (LPVOID *)&ffi, &len) &&
+>             len >= sizeof(VS_FIXEDFILEINFO)) {
+>             maj = HIWORD(ffi->dwFileVersionMS);
+>             min = LOWORD(ffi->dwFileVersionMS);
+>             hal = maj < 6 || (maj == 6 && min == 0);
+>             wsprintfA(why, "beep.sys %lu.%lu", maj, min);
+>         }
+>         LocalFree(buf);
+>     }
+>     FreeLibrary(hVer);
+>     return hal;
+> }
+> 
+> /*
+>  * Setting from the process environment, else from the CpuEnv registry key
+>  * (NTVDM's getenv() in obj.vdm\ntvdm.c reads
+>  * HKLM\SYSTEM\CurrentControlSet\Control\Wow\CpuEnv).
+>  */
+> static BOOL SpkGetEnv(LPCSTR name, char *buf, DWORD cb)
+> {
+>     DWORD n = GetEnvironmentVariableA(name, buf, cb);
+>     char *reg;
+> 
+>     if (n != 0 && n < cb) {
+>         return TRUE;
+>     }
+>     reg = getenv(name);
+>     if (reg == NULL || lstrlenA(reg) >= (int)cb) {
+>         return FALSE;
+>     }
+>     lstrcpyA(buf, reg);
+>     return TRUE;
+> }
+> 
+> static ULONG SpkEnvUlong(LPCSTR name, ULONG def)
+> {
+>     char buf[16];
+> 
+>     if (!SpkGetEnv(name, buf, sizeof(buf))) {
+>         return def;
+>     }
+>     return (ULONG)strtoul(buf, NULL, 0);
+> }
+> 
+> static VOID SpkDecide(VOID)
+> {
+>     char buf[16], why[64], msg[128];
+>     BOOL n;
+>     ULONG vol;
+> 
+>     if (SpkMode != SPK_MODE_UNDECIDED) {
+>         return;
+>     }
+>     vol = SpkEnvUlong("NTVDM_SPK_VOLUME", 100);
+>     if (vol > 400) {
+>         vol = 400;
+>     }
+>     SpkAmp = (LONG)(SPK_AMP * vol / 100);
+> 
+>     n = SpkGetEnv("NTVDM_SPEAKER", buf, sizeof(buf));
+>     if (n && (buf[0] == 's' || buf[0] == 'S')) {
+>         SpkMode = SPK_MODE_STREAM;
+>         lstrcpyA(why, "NTVDM_SPEAKER");
+>     } else if (n && (buf[0] == 'b' || buf[0] == 'B')) {
+>         SpkMode = SPK_MODE_BEEP;
+>         lstrcpyA(why, "NTVDM_SPEAKER");
+>     } else if (SpkBeepHook != NULL) {
+>         SpkMode = SPK_MODE_BEEP;
+>         lstrcpyA(why, "VDD beep hook");
+>     } else {
+>         SpkMode = SpkHalBeeper(why, sizeof(why)) ? SPK_MODE_BEEP : SPK_MODE_STREAM;
+>     }
+>     wsprintfA(msg, "NTVDM: PC speaker uses %s (%s)\n",
+>               SpkMode == SPK_MODE_STREAM ? "sampled stream" :
+>               SpkBeepHook != NULL ? "VDD beep hook" : "beep device", why);
+>     OutputDebugStringA(msg);
+> }
+> 
+> /*
+>  * Exported for VDDs (e.g. SPKRFIX): route the beep device requests of the
+>  * PC speaker emulation to pfnNew instead of BEEP.SYS.  Selects beep mode
+>  * unless NTVDM_SPEAKER forces the stream.  NULL removes the hook and
+>  * restores automatic selection.  Returns the previous hook.
+>  */
+> PFN_LAZYBEEP WINAPI NtvdmSetBeepHook(PFN_LAZYBEEP pfnNew)
+> {
+>     PFN_LAZYBEEP prev = SpkBeepHook;
+> 
+>     SpkBeepHook = pfnNew;
+>     SpkMode = SPK_MODE_UNDECIDED;
+>     return prev;
+> }
+> 
+> /* ------------------------- renderer thread ------------------------- */
+> 
+> static BOOL SpkOpenWave(VOID)
+> {
+>     HMODULE hWinmm = LoadLibraryA("winmm.dll");
+>     WAVEFORMATEX wfx;
+>     ULONG i;
+> 
+>     if (hWinmm == NULL) {
+>         return FALSE;
+>     }
+>     SpkWoOpen = (SPK_WOOPEN)GetProcAddress(hWinmm, "waveOutOpen");
+>     SpkWoPrepare = (SPK_WOHDR)GetProcAddress(hWinmm, "waveOutPrepareHeader");
+>     SpkWoUnprepare = (SPK_WOHDR)GetProcAddress(hWinmm, "waveOutUnprepareHeader");
+>     SpkWoWrite = (SPK_WOHDR)GetProcAddress(hWinmm, "waveOutWrite");
+>     SpkWoReset = (SPK_WODEV)GetProcAddress(hWinmm, "waveOutReset");
+>     SpkWoClose = (SPK_WODEV)GetProcAddress(hWinmm, "waveOutClose");
+>     SpkWoGetPos = (SPK_WOPOS)GetProcAddress(hWinmm, "waveOutGetPosition");
+>     SpkTimeBegin = (SPK_TIMEPER)GetProcAddress(hWinmm, "timeBeginPeriod");
+>     SpkTimeEnd = (SPK_TIMEPER)GetProcAddress(hWinmm, "timeEndPeriod");
+>     if (!SpkWoOpen || !SpkWoPrepare || !SpkWoUnprepare || !SpkWoWrite ||
+>         !SpkWoReset || !SpkWoClose || !SpkWoGetPos) {
+>         return FALSE;
+>     }
+>     if (SpkPcm == NULL) {
+>         SpkPcm = (SHORT *)VirtualAlloc(NULL, SPK_NUM_HDRS * SPK_HDR_SAMPLES * sizeof(SHORT),
+>                                        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+>         if (SpkPcm == NULL) {
+>             return FALSE;
+>         }
+>     }
+>     RtlZeroMemory(&wfx, sizeof(wfx));
+>     wfx.wFormatTag = WAVE_FORMAT_PCM;
+>     wfx.nChannels = 1;
+>     wfx.nSamplesPerSec = SPK_RATE;
+>     wfx.wBitsPerSample = 16;
+>     wfx.nBlockAlign = 2;
+>     wfx.nAvgBytesPerSec = SPK_RATE * 2;
+>     if (SpkWoOpen(&SpkWave, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+>         SpkWave = NULL;
+>         return FALSE;
+>     }
+>     for (i = 0; i < SPK_NUM_HDRS; i++) {
+>         RtlZeroMemory(&SpkHdr[i], sizeof(WAVEHDR));
+>         SpkHdr[i].lpData = (LPSTR)(SpkPcm + i * SPK_HDR_SAMPLES);
+>         SpkHdr[i].dwBufferLength = SPK_HDR_SAMPLES * sizeof(SHORT);
+>         SpkWoPrepare(SpkWave, &SpkHdr[i], sizeof(WAVEHDR));
+>     }
+>     SpkHdrIdx = SpkHdrFill = 0;
+>     SpkGenerated = SpkSubmitted = SpkDevPos64 = 0;
+>     SpkLastPos = 0;
+>     SpkPosQpc = SpkQpcNow();
+>     SpkXPrev = SpkYPrev = 0;
+>     if (SpkTimeBegin) {
+>         SpkTimeBegin(1);
+>     }
+>     return TRUE;
+> }
+> 
+> static VOID SpkCloseWave(VOID)
+> {
+>     ULONG i;
+> 
+>     if (SpkWave != NULL) {
+>         SpkWoReset(SpkWave);
+>         for (i = 0; i < SPK_NUM_HDRS; i++) {
+>             SpkWoUnprepare(SpkWave, &SpkHdr[i], sizeof(WAVEHDR));
+>         }
+>         SpkWoClose(SpkWave);
+>         SpkWave = NULL;
+>         if (SpkTimeEnd) {
+>             SpkTimeEnd(1);
+>         }
+>     }
+> }
+> 
+> /* device play position in samples, extrapolated between coarse updates */
+> static ULONGLONG SpkDevPos(LONGLONG now)
+> {
+>     MMTIME mt;
+>     DWORD pos;
+>     ULONGLONG ext, est;
+> 
+>     mt.wType = TIME_SAMPLES;
+>     if (SpkWoGetPos(SpkWave, &mt, sizeof(MMTIME)) != MMSYSERR_NOERROR) {
+>         return SpkDevPos64;
+>     }
+>     if (mt.wType == TIME_SAMPLES) {
+>         pos = mt.u.sample;
+>     } else if (mt.wType == TIME_BYTES) {
+>         pos = mt.u.cb / 2;
+>     } else {
+>         return SpkDevPos64;
+>     }
+>     if (pos != SpkLastPos) {
+>         SpkDevPos64 += (DWORD)(pos - SpkLastPos);
+>         SpkLastPos = pos;
+>         SpkPosQpc = now;
+>         return SpkDevPos64;
+>     }
+>     ext = (ULONGLONG)((now - SpkPosQpc) * SPK_RATE / SpkQpf.QuadPart);
+>     if (ext > SPK_RATE / 64) {
+>         ext = SPK_RATE / 64;
+>     }
+>     est = SpkDevPos64 + ext;
+>     return est > SpkSubmitted ? SpkSubmitted : est;
+> }
+> 
+> static VOID SpkPut(LONG s)
+> {
+>     if (s > 32767) {
+>         s = 32767;
+>     } else if (s < -32768) {
+>         s = -32768;
+>     }
+>     SpkPcm[SpkHdrIdx * SPK_HDR_SAMPLES + SpkHdrFill] = (SHORT)s;
+>     SpkGenerated++;
+>     if (++SpkHdrFill == SPK_HDR_SAMPLES) {
+>         SpkWoWrite(SpkWave, &SpkHdr[SpkHdrIdx], sizeof(WAVEHDR));
+>         SpkSubmitted += SPK_HDR_SAMPLES;
+>         SpkHdrFill = 0;
+>         SpkHdrIdx = (SpkHdrIdx + 1) % SPK_NUM_HDRS;
+>     }
+> }
+> 
+> static VOID SpkTakeSnapshot(LONGLONG now)
+> {
+>     EnterCriticalSection(&SpkLock);
+>     SpkW = SpkSnapW;
+>     SpkPpi = SpkSnapPpi;
+>     SpkHead = SpkTail;
+>     SpkResync = FALSE;
+>     LeaveCriticalSection(&SpkLock);
+>     SpkLastEvQpc = now;
+> }
+> 
+> /* render up to the device position + lead; FALSE when idle */
+> static BOOL SpkTick(VOID)
+> {
+>     LONGLONG now = SpkQpcNow();
+>     ULONGLONG nowClk = SpkQpcToClk(now);
+>     ULONGLONG dev, target, want, a, b, t, end, nextEv, hiClk, step;
+>     ULONG head, tail;
+>     LONGLONG err, adj, lim;
+>     BOOL resync, lvl, active;
+>     LONG x, y;
+> 
+>     EnterCriticalSection(&SpkLock);
+>     resync = SpkResync || SpkMode != SPK_MODE_STREAM;
+>     tail = SpkTail;
+>     LeaveCriticalSection(&SpkLock);
+>     if (resync) {
+>         SpkTakeSnapshot(now);
+>         if (SpkMode != SPK_MODE_STREAM) {
+>             SpkPpi = FALSE;
+>         }
+>         EnterCriticalSection(&SpkLock);
+>         tail = SpkTail;
+>         LeaveCriticalSection(&SpkLock);
+>     }
+>     head = SpkHead;
+> 
+>     /*
+>      * Keep the render clock at "play time of this sample minus the fixed
+>      * latency": slew the step by up to 0.5 %, jump on large errors.
+>      */
+>     dev = SpkDevPos(now);
+>     want = nowClk + (SpkGenerated - dev) * SPK_PIT_HZ / SPK_RATE;
+>     want -= (ULONGLONG)SPK_PIT_HZ * (SPK_LEAD_MS + SPK_MARGIN_MS) / 1000;
+>     err = (LONGLONG)(want - (SpkPos >> 16));
+>     if (err > (LONGLONG)SPK_PIT_HZ * SPK_RESYNC_MS / 1000 ||
+>         err < -(LONGLONG)SPK_PIT_HZ * SPK_RESYNC_MS / 1000) {
+>         SpkPos = want << 16;
+>         err = 0;
+>     }
+>     lim = (LONGLONG)(SpkStep / 200);
+>     adj = err * 3 / 4;
+>     if (adj > lim) {
+>         adj = lim;
+>     } else if (adj < -lim) {
+>         adj = -lim;
+>     }
+>     step = (ULONGLONG)((LONGLONG)SpkStep + adj);
+> 
+>     target = dev + (ULONGLONG)SPK_RATE * SPK_LEAD_MS / 1000;
+>     while (SpkGenerated < target &&
+>            (SpkHdrFill != 0 || !(SpkHdr[SpkHdrIdx].dwFlags & WHDR_INQUEUE))) {
+>         a = SpkPos >> 16;
+>         SpkPos += step;
+>         b = SpkPos >> 16;
+>         hiClk = 0;
+>         for (t = a; t < b; t = end) {
+>             while (head != tail && SpkQ[head].clk <= t) {
+>                 SpkW = SpkQ[head].w;
+>                 SpkPpi = SpkQ[head].ppi;
+>                 head = (head + 1) & (SPK_QSIZE - 1);
+>                 SpkLastEvQpc = now;
+>             }
+>             nextEv = head != tail ? SpkQ[head].clk : SPK_INF;
+>             lvl = SpkLevel(&SpkW, t, &end) && SpkPpi;
+>             if (end > b) {
+>                 end = b;
+>             }
+>             if (end > nextEv) {
+>                 end = nextEv;
+>             }
+>             if (lvl) {
+>                 hiClk += end - t;
+>             }
+>         }
+>         x = b > a ? (LONG)(hiClk * SpkAmp / (b - a)) : SpkXPrev;
+>         /* DC blocker, ~19 Hz */
+>         y = x - SpkXPrev + (LONG)(((LONGLONG)SpkYPrev * 4085) >> 12);
+>         SpkXPrev = x;
+>         SpkYPrev = y;
+>         SpkPut(y);
+>     }
+> 
+>     EnterCriticalSection(&SpkLock);
+>     SpkHead = head;
+>     LeaveCriticalSection(&SpkLock);
+> 
+>     lvl = SpkLevel(&SpkW, SpkPos >> 16, &end);
+>     active = SpkPpi && (SpkW.repeat || end < SPK_INF);
+>     if (head != tail || active) {
+>         SpkLastEvQpc = now;
+>     }
+>     return now - SpkLastEvQpc < SpkQpf.QuadPart * SPK_IDLE_CLOSE_MS / 1000;
+> }
+> 
+> static DWORD WINAPI SpkThreadProc(LPVOID p)
+> {
+>     LONGLONG now;
+> 
+>     UNREFERENCED_PARAMETER(p);
+>     while (!SpkExit) {
+>         WaitForSingleObject(SpkWake, SpkWave != NULL ? 1 : INFINITE);
+>         if (SpkExit) {
+>             break;
+>         }
+>         if (SpkWave == NULL) {
+>             EnterCriticalSection(&SpkLock);
+>             SpkWantOpen = FALSE;
+>             LeaveCriticalSection(&SpkLock);
+>             if (!SpkOpenWave()) {
+>                 SpkCloseWave();
+>                 continue;               /* no device: stay silent */
+>             }
+>             now = SpkQpcNow();
+>             SpkTakeSnapshot(now);
+>             SpkPos = (SpkQpcToClk(now) -
+>                       (ULONGLONG)SPK_PIT_HZ * (SPK_LEAD_MS + SPK_MARGIN_MS) / 1000) << 16;
+>             EnterCriticalSection(&SpkLock);
+>             SpkOpen = TRUE;
+>             LeaveCriticalSection(&SpkLock);
+>         }
+>         if (!SpkTick()) {
+>             BOOL idle;
+> 
+>             /* close only if nothing was queued since the tick */
+>             EnterCriticalSection(&SpkLock);
+>             idle = SpkTail == SpkHead;
+>             if (idle) {
+>                 SpkOpen = FALSE;
+>                 SpkResync = TRUE;
+>             }
+>             LeaveCriticalSection(&SpkLock);
+>             if (idle) {
+>                 SpkCloseWave();
+>             }
+>         }
+>     }
+>     SpkCloseWave();
+>     return 0;
+> }
+> 
+> /* ------------------------- CPU thread side ------------------------- */
+> 
+> static BOOL SpkInit(VOID)
+> {
+>     if (!SpkLockInit) {
+>         InitializeCriticalSection(&SpkLock);
+>         QueryPerformanceFrequency(&SpkQpf);
+>         SpkQpcBase = SpkQpcNow() - SpkQpf.QuadPart;    /* clocks start at 1 s */
+>         SpkStep = ((ULONGLONG)SPK_PIT_HZ << 16) / SPK_RATE;
+>         SpkSnapW.t0 = 0;
+>         SpkSnapW.first = SPK_INF;           /* OUT2 high */
+>         SpkSnapW.second = 0;
+>         SpkSnapW.firstHi = TRUE;
+>         SpkSnapW.repeat = FALSE;
+>         SpkSnapW.preLevel = TRUE;
+>         SpkLockInit = TRUE;
+>     }
+>     return TRUE;
+> }
+> 
+> /*
+>  * Sample clock for speaker drivers that run in a fast IRQ0 handler
+>  * (RealSound in Mean Streets: one PWM sample per 17 kHz tick).  The CPU
+>  * emulation delivers such ticks in bursts -- each queued IRQ0 is raised at
+>  * the previous one's EOI -- so host time stamps would bunch the samples into
+>  * a rattle.  With channel 0 faster than 1 kHz the events are stamped with a
+>  * virtual clock that advances one channel 0 period per timer EOI (timer.c
+>  * TimerEoiHook), kept within SPK_VIRT_SHIFT_MS behind real time and shifted
+>  * that far ahead so a drained backlog still arrives before it is due.
+>  */
+> #define SPK_VIRT_MAXPERIOD  1193        /* IRQ0 faster than 1 kHz */
+> #define SPK_VIRT_SHIFT_MS   120
+> #define SPK_VIRT_IDLE_MS    100         /* no timer EOI: back to host time */
+> 
+> static BOOL             SpkVActive = FALSE;
+> static ULONGLONG        SpkVClk;            /* clock of the tick in service */
+> static LONGLONG         SpkVQpc;
+> static ULONG            SpkVPeriod;
+> 
+> void HostSpkTimerEoi(unsigned long period)
+> {
+>     LONGLONG q;
+>     ULONGLONG now, lagMax;
+> 
+>     if (period >= SPK_VIRT_MAXPERIOD) {
+>         SpkVActive = FALSE;
+>         return;
+>     }
+>     SpkInit();
+>     q = SpkQpcNow();
+>     now = SpkQpcToClk(q);
+>     lagMax = (ULONGLONG)SPK_PIT_HZ * SPK_VIRT_SHIFT_MS / 1000;
+>     if (!SpkVActive) {
+>         SpkVClk = now;
+>         SpkVActive = TRUE;
+>     }
+>     SpkVClk += period;
+>     if (SpkVClk > now) {
+>         SpkVClk = now;
+>     } else if (SpkVClk + lagMax < now) {
+>         SpkVClk = now - lagMax;
+>     }
+>     SpkVQpc = q;
+>     SpkVPeriod = period;
+> }
+> 
+> static ULONGLONG SpkEventClk(VOID)
+> {
+>     LONGLONG q = SpkQpcNow();
+>     ULONGLONG now = SpkQpcToClk(q), off;
+> 
+>     if (SpkVActive && q - SpkVQpc > SpkQpf.QuadPart * SPK_VIRT_IDLE_MS / 1000) {
+>         SpkVActive = FALSE;
+>     }
+>     if (!SpkVActive) {
+>         return now;
+>     }
+>     off = now - SpkQpcToClk(SpkVQpc);
+>     if (off > SpkVPeriod) {
+>         off = SpkVPeriod;
+>     }
+>     return SpkVClk + off + (ULONGLONG)SPK_PIT_HZ * SPK_VIRT_SHIFT_MS / 1000;
+> }
+> 
+> /* queue the current state; called with SoundLock held */
+> static VOID SpkPush(ULONGLONG clk)
+> {
+>     DWORD id;
+>     BOOL wake = FALSE;
+> 
+>     SpkDecide();
+>     if (SpkMode != SPK_MODE_STREAM) {
+>         return;
+>     }
+>     if (SpkThreadH == NULL) {
+>         SpkWake = CreateEvent(NULL, FALSE, FALSE, NULL);
+>         SpkExit = FALSE;
+>         SpkThreadH = SpkWake ? CreateThread(NULL, 0, SpkThreadProc, NULL, 0, &id) : NULL;
+>         if (SpkThreadH == NULL) {
+>             SpkMode = SPK_MODE_BEEP;
+>             OutputDebugStringA("NTVDM: PC speaker stream thread failed, using beep device\n");
+>             return;
+>         }
+>         SetThreadPriority(SpkThreadH, THREAD_PRIORITY_TIME_CRITICAL);
+>     }
+>     EnterCriticalSection(&SpkLock);
+>     if (!SpkOpen) {
+>         /* the renderer starts from the snapshot */
+>         SpkResync = TRUE;
+>         if (SpkSnapPpi && !SpkWantOpen) {
+>             SpkWantOpen = TRUE;
+>             wake = TRUE;
+>         }
+>     } else if (((SpkTail + 1) & (SPK_QSIZE - 1)) == SpkHead) {
+>         SpkResync = TRUE;                   /* overflow: take the snapshot */
+>     } else {
+>         SpkQ[SpkTail].clk = clk;
+>         SpkQ[SpkTail].w = SpkSnapW;
+>         SpkQ[SpkTail].ppi = SpkSnapPpi;
+>         SpkTail = (SpkTail + 1) & (SPK_QSIZE - 1);
+>     }
+>     LeaveCriticalSection(&SpkLock);
+>     if (wake) {
+>         SetEvent(SpkWake);
+>     }
+> }
+> 
+> static VOID SpkOnWave(int delay, ULONG lo, ULONG hi, int lohi, int repeat)
+> {
+>     ULONGLONG clk, end, l, h;
+>     BOOL pre;
+> 
+>     SpkInit();
+>     clk = SpkEventClk();
+>     l = lo == INFINITE ? SPK_INF : lo;
+>     h = hi == INFINITE ? SPK_INF : hi;
+>     EnterCriticalSection(&SpkLock);
+>     pre = SpkLevel(&SpkSnapW, clk, &end);
+>     SpkSnapW.preLevel = pre;
+>     SpkSnapW.t0 = clk + (delay > 0 ? (ULONGLONG)delay : 0);
+>     SpkSnapW.firstHi = lohi ? TRUE : FALSE;
+>     SpkSnapW.first = lohi ? h : l;
+>     SpkSnapW.second = lohi ? l : h;
+>     SpkSnapW.repeat = repeat ? TRUE : FALSE;
+>     LeaveCriticalSection(&SpkLock);
+>     SpkPush(clk);
+> }
+> 
+> static VOID SpkOnPpi(BYTE value)
+> {
+>     BOOL on = (value & 2) ? TRUE : FALSE;
+> 
+>     SpkInit();
+>     if (on == SpkSnapPpi) {
+>         return;
+>     }
+>     EnterCriticalSection(&SpkLock);
+>     SpkSnapPpi = on;
+>     LeaveCriticalSection(&SpkLock);
+>     SpkPush(SpkEventClk());
+> }
+> 
+> static VOID SpkShutdown(VOID)
+> {
+>     if (SpkThreadH != NULL) {
+>         SpkExit = TRUE;
+>         SetEvent(SpkWake);
+>         if (WaitForSingleObject(SpkThreadH, 1000) == WAIT_TIMEOUT) {
+>             TerminateThread(SpkThreadH, 0);
+>         }
+>         CloseHandle(SpkThreadH);
+>         SpkThreadH = NULL;
+>     }
+>     if (SpkWake != NULL) {
+>         CloseHandle(SpkWake);
+>         SpkWake = NULL;
+>     }
+> }
+> #endif /* !NEC_98 */
+> 
+107a933,934
 > 	static BOOL bInitialized = FALSE;
 > 
-110c112,113
+110c937,938
 <     } else {
 ---
 > 		bInitialized = TRUE;
 >     } else if (bInitialized) {
+113a942,944
+> #ifndef NEC_98
+>             SpkShutdown();
+> #endif
+192a1024,1032
+> #ifndef NEC_98
+>   if (Freq) {
+>       SpkDecide();
+>       }
+>   if (SpkMode == SPK_MODE_STREAM) {
+>       return;
+>       }
+> #endif
+> 
+215a1056,1061
+> #ifndef NEC_98
+>           if (SpkBeepHook != NULL) {
+>               SpkBeepHook(Freq, Duration);
+>               return;
+>               }
+> #endif
+281a1128,1130
+> #ifndef NEC_98
+>     SpkOnWave(delay, loclocks, hiclocks, lohi, repeat);
+> #endif
+314a1164,1166
+> #ifndef NEC_98
+>    SpkOnPpi(PortValue);
+> #endif
+--- NT4\private\mvdm\softpc.new\obj.vdm\ntvdm.src
++++ nt\private\mvdm\softpc.new\obj.vdm\ntvdm.src
+285a286,287
+>     NtvdmSetBeepHook                ; PC speaker beep hook for VDDs (nt_sound.c)
+> 

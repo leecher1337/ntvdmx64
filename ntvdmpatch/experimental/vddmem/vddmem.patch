@@ -410,7 +410,7 @@
 > 
 --- NT4\private\mvdm\softpc.new\obj.vdm\ntvdm.src
 +++ nt\private\mvdm\softpc.new\obj.vdm\ntvdm.src
-298a299
+300a301
 > 	video_copy              DATA
 --- NT4\private\mvdm\v86\haxm\x86\sas.c
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
