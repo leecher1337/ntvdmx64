@@ -1603,7 +1603,7 @@ void S_2238_GenericByteWrite(int eaOff, IU8 eaVal)
     break;
 
   case 3:
-    rot = (IU8)(GDP->VGAGlobals.rotate>>24);
+    rot = (IU8)(GDP->VGAGlobals.rotate & 7);   /* plain GC3 count (setVideorotate) */
     if (rot < 8) eaVal = (eaVal << (8 - rot)) | (eaVal >> rot);
     pattern = GDP->VGAGlobals.chain == 0?UCB3DATA(eaVal):eaVal;
 
@@ -1625,7 +1625,7 @@ void S_2238_GenericByteWrite(int eaOff, IU8 eaVal)
     }
     else 
     {
-      rot = (IU8)(GDP->VGAGlobals.rotate>>24);
+      rot = (IU8)(GDP->VGAGlobals.rotate & 7);   /* plain GC3 count (setVideorotate) */
       if (rot < 8) eaVal = (eaVal << (8 - rot)) | (eaVal >> rot);
       pattern = GDP->VGAGlobals.chain == 0?UCB3DATA(eaVal):eaVal;
     }
@@ -1638,7 +1638,7 @@ void S_2238_GenericByteWrite(int eaOff, IU8 eaVal)
 
   if (GDP->VGAGlobals.chain == 0)
   {
-    EVID_MARK_BYTE(4 * eaOff);
+    EVID_MARK_BYTE(eaOff);   /* plane offset, as UCBWRTF marks */
     UCBWRTWPL(4 * eaOff,pattern);
   }
   else 
@@ -1657,7 +1657,7 @@ void S_2239_GenericByteFill(int eaOff, IU8 eaVal, IU32 count)
 
   ENTER_FUNC(2239);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?4:1;
+  fact = 1;   /* eaOff is a plane offset in every mode */
   for (i=0; i<count; i++, eaOff+=fact)
     S_2238_GenericByteWrite(eaOff, eaVal);
 }
@@ -1668,7 +1668,7 @@ void S_2240_GenericByteMove_Fwd (IU32 eaOff, IHPE fromOff, IU32 count, IBOOL src
 
   ENTER_FUNC(2239);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?4:1;
+  fact = 1;   /* eaOff is a plane offset in every mode */
   if (srcInRAM)
   {
     for (i=0; i<count; i++, eaOff+=fact)
@@ -1695,94 +1695,11 @@ void S_2240_GenericByteMove_Fwd (IU32 eaOff, IHPE fromOff, IU32 count, IBOOL src
 
 void S_2241_GenericWordWrite(int eaOff, IU16 eaVal)
 {
-  IU8 rot;
-  IU32 pattern, patternHi, mask;
-
-  ENTER_FUNC(2238);
-
-  switch (GDP->VGAGlobals.wrmode)
-  {
-  case 1:
-    pattern   = patternHi = GDP->VGAGlobals.latches;
-    break;
-
-  case 2:
-    if (GDP->VGAGlobals.chain == 0 && GDP->VGAGlobals.dither)
-      pattern = patternHi = GDP->VGAGlobals.v7_fg_latches;
-    else
-      pattern = patternHi = GDP->VGAGlobals.sr_lookup[eaVal & 0xF];
-    pattern   = UCBMSK(pattern);
-    patternHi = UCBMSK(patternHi);
-    break;
-
-  case 0:
-  case 3:
-    if (GDP->VGAGlobals.wrmode == 0 && GDP->VGAGlobals.chain == 0 && GDP->VGAGlobals.dither)
-      pattern = GDP->VGAGlobals.v7_fg_latches;
-    else
-    {
-      rot = (IU8)(GDP->VGAGlobals.rotate>>24);
-      if (rot < 8)
-      {
-        pattern   = (IU8)((IU8)eaVal << (8 - rot)) | ((IU8)eaVal >> rot);
-        patternHi = (IU8)(eaVal>>8);
-        patternHi = (IU8)((IU8)eaVal << (8 - rot)) | ((IU8)eaVal >> rot);
-      }
-      else
-      {
-        pattern = (IU8)eaVal;
-        patternHi = (IU8)(eaVal>>8);
-      }
-      if (GDP->VGAGlobals.chain == 0)
-      {
-        pattern   = UCB3DATA(pattern);
-        patternHi = UCB3DATA(pattern);
-      }
-    }
-
-    if (GDP->VGAGlobals.wrmode == 3)
-    {
-      mask = GDP->VGAGlobals.dither?GDP->VGAGlobals.v7_fg_latches:GDP->VGAGlobals.sr_masked_val;
-      switch (GDP->VGAGlobals.wrstate)
-      {
-        case 2: mask &= GDP->VGAGlobals.latches; break;
-        case 4: mask |= GDP->VGAGlobals.latches; break;
-        case 6: mask ^= GDP->VGAGlobals.latches; break;
-        case 8: pattern &= GDP->VGAGlobals.bit_prot_mask; break;
-      }
-      pattern   = pattern   & mask | GDP->VGAGlobals.latches & ~pattern;
-      patternHi = patternHi & mask | GDP->VGAGlobals.latches & ~pattern;
-    }
-    else
-    {
-      if ( GDP->VGAGlobals.wrstate & 16 )
-      {
-        pattern   = UCB5MSKD(pattern);
-        patternHi = UCB5MSKD(pattern);
-      }
-      pattern   = UCBMSK(pattern);
-      patternHi = UCBMSK(patternHi);
-    }
-    break;
-  }
-
-  if (GDP->VGAGlobals.chain == 0)
-  {
-    UCBWRTWPL(4 * eaOff,pattern);
-    eaOff++;
-    UCBWRTWPL(4 * eaOff,patternHi);
-    EVID_MARK_BYTE(4 * eaOff);
-  }
-  else 
-  {
-    if (GDP->VGAGlobals.plane_enable & (1 << (eaOff & 3)))
-      GDP->VGAGlobals.VGA_wplane[eaOff] = (IU8)pattern;
-    if (GDP->VGAGlobals.plane_enable & (1 << ((eaOff + 1) & 3)))
-    {
-      GDP->VGAGlobals.VGA_wplane[eaOff+1] = (IU8)patternHi;
-      EVID_MARK_BYTE(eaOff+1);
-    }
-  }
+  /* A word store is two byte stores at consecutive plane offsets; the
+   * latches are not reloaded in between, so this is exact. */
+  ENTER_FUNC(2241);
+  S_2238_GenericByteWrite(eaOff, (IU8)eaVal);
+  S_2238_GenericByteWrite(eaOff + 1, (IU8)(eaVal >> 8));
 }
 
 void S_2242_GenericWordFill(int eaOff, IU16 eaVal, IU32 count)
@@ -1791,7 +1708,7 @@ void S_2242_GenericWordFill(int eaOff, IU16 eaVal, IU32 count)
 
   ENTER_FUNC(2242);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?8:2;
+  fact = 2;
   for (i=0; i<count; i++, eaOff+=fact)
     S_2241_GenericWordWrite(eaOff, eaVal);
 }
@@ -1802,7 +1719,7 @@ void S_2243_GenericWordMove_Fwd (IU32 eaOff, IHPE fromOff, IU32 count, IBOOL src
 
   ENTER_FUNC(2243);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?8:2;
+  fact = 2;
   if (srcInRAM)
   {
     for (i=0; i<count; i++, eaOff+=fact)
@@ -1832,7 +1749,7 @@ void S_2244_GenericDwordWrite(int eaOff, IU32 eaVal)
 
   ENTER_FUNC(2244);
   S_2241_GenericWordWrite(eaOff, (IU16)eaVal);
-  eaOff += GDP->VGAGlobals.chain?2:8;
+  eaOff += 2;
   S_2241_GenericWordWrite(eaOff, (IU16)(eaVal>>16));
 }
 
@@ -1842,7 +1759,7 @@ void S_2245_GenericDwordFill(int eaOff, IU32 eaVal, IU32 count)
 
   ENTER_FUNC(2245);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?16:4;
+  fact = 4;
   for (i=0; i<count; i++, eaOff+=fact)
     S_2244_GenericDwordWrite(eaOff, eaVal);
 }
@@ -1859,7 +1776,7 @@ void S_2247_GenericByteMove_Bwd (IU32 eaOff, IHPE fromOff, IU32 count, IBOOL src
 
   ENTER_FUNC(2247);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?-4:-1;
+  fact = -1;
   if (srcInRAM)
   {
     for (i=0; i<count; i++, eaOff+=fact)
@@ -1889,7 +1806,7 @@ void S_2248_GenericWordMove_Bwd (IU32 eaOff, IHPE fromOff, IU32 count, IBOOL src
 
   ENTER_FUNC(2248);
   if (!count) return;
-  fact = GDP->VGAGlobals.chain == 0?-8:-2;
+  fact = -2;
   if (srcInRAM)
   {
     for (i=0; i<count; i++, eaOff+=fact)

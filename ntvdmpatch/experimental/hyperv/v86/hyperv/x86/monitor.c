@@ -2802,6 +2802,56 @@ static BOOL hyperv_emulate_vram_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
         break;
     }
 
+    /* ---- SCAS AL/AX/EAX - [ES:(E)DI] and CMPS [DS:(E)SI] - [ES:(E)DI]
+     * (REPE/REPNE).  A plain SCASB on the aperture is an EGA latch-load
+     * idiom (Titus the Fox's sprite blit: lodsb; scasb; dec di; stosb).
+     * Dropped as "unhandled", the latches stayed stale and DI was not
+     * advanced, so the following stosb landed one byte to the left. */
+    case I_SCASB: case I_SCASW: case I_SCASD:
+    case I_RE_SCASB: case I_RE_SCASW: case I_RE_SCASD:
+    case I_RNE_SCASB: case I_RNE_SCASW: case I_RNE_SCASD:
+    case I_CMPSB: case I_CMPSW: case I_CMPSD:
+    case I_RE_CMPSB: case I_RE_CMPSW: case I_RE_CMPSD:
+    case I_RNE_CMPSB: case I_RNE_CMPSW: case I_RNE_CMPSD: {
+        USHORT id   = d.inst_id;
+        int   cmps  = (id == I_CMPSB || id == I_CMPSW || id == I_CMPSD ||
+                       id == I_RE_CMPSB || id == I_RE_CMPSW || id == I_RE_CMPSD ||
+                       id == I_RNE_CMPSB || id == I_RNE_CMPSW || id == I_RNE_CMPSD);
+        int   repe  = (id == I_RE_SCASB || id == I_RE_SCASW || id == I_RE_SCASD ||
+                       id == I_RE_CMPSB || id == I_RE_CMPSW || id == I_RE_CMPSD);
+        int   repne = (id == I_RNE_SCASB || id == I_RNE_SCASW || id == I_RNE_SCASD ||
+                       id == I_RNE_CMPSB || id == I_RNE_CMPSW || id == I_RNE_CMPSD);
+        int   sz    = (id == I_SCASB || id == I_RE_SCASB || id == I_RNE_SCASB ||
+                       id == I_CMPSB || id == I_RE_CMPSB || id == I_RNE_CMPSB) ? 1
+                    : (id == I_SCASW || id == I_RE_SCASW || id == I_RNE_SCASW ||
+                       id == I_CMPSW || id == I_RE_CMPSW || id == I_RNE_CMPSW) ? 2 : 4;
+        int   a32   = (d.address_size == ADDR_32);
+        int   step  = getDF() ? -sz : sz;
+        DWORD es    = (DWORD)state._es.base;
+        DWORD ds    = cmps ? vram_src_seg_base(cur_lin, d.prefix_sz) : 0;
+        DWORD edi   = a32 ? getEDI() : getDI();
+        DWORD esi   = a32 ? getESI() : getSI();
+        DWORD cnt   = (repe || repne) ? (a32 ? getECX() : getCX()) : 1;
+        DWORD ef    = (DWORD)state._eflags;
+        DWORD acc   = vram_reg_get(sz, 0);
+
+        while (cnt) {
+            DWORD dst = vram_read(es + (a32 ? edi : (edi & 0xFFFF)), sz);
+            DWORD src = cmps ? vram_read(ds + (a32 ? esi : (esi & 0xFFFF)), sz) : acc;
+            (void)alu_compute(ALU_CMP, src, dst, sz, &ef);
+            edi += step;
+            if (cmps) esi += step;
+            cnt--;
+            if (repe  && !(ef & 0x40u)) break;    /* REPE: stop on ZF=0  */
+            if (repne &&  (ef & 0x40u)) break;    /* REPNE: stop on ZF=1 */
+        }
+        state._eflags = ef;
+        if (a32) { setEDI(edi);            if (cmps) setESI(esi); }
+        else     { setDI((USHORT)edi);     if (cmps) setSI((USHORT)esi); }
+        if (repe || repne) { if (a32) setECX(cnt); else setCX((USHORT)cnt); }
+        break;
+    }
+
     default: {
         /* ---- binary ALU with one VRAM operand (AND/OR/XOR/ADD/...) ---- */
         int sz, writes, op = alu_op_of(d.inst_id, &sz, &writes);
