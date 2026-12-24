@@ -2303,6 +2303,49 @@ static void whp_create_diag(char *out, int cb)
     OutputDebugStringA(out);
 }
 
+/* The 32-bit WinHvPlatform.dll wrapper loads the 64-bit WinHvPlatform.dll
+ * with the 64-bit loader, which initializes a 64-bit KernelBase in this
+ * WoW64 process.  Like the 32-bit one at process start, its DLL init calls
+ * CsrClientConnectToServer(BASESRV) with its CtrlRoutine, and CSRSS keeps
+ * the last routine registered.  From then on every console control event
+ * starts a thread at the 64-bit KernelBase!CtrlRoutine, which knows none of
+ * our handlers: SYSTEM_ROOT_CONSOLE_EVENT (parent cmd.exe exited) is
+ * ignored, so the VDM never terminates and the console hangs, and
+ * close/Ctrl+Break kill the process without CntrlHandler.  Repeat the
+ * registration of the 32-bit KernelBase after the wrapper was loaded. */
+typedef LONG (NTAPI *PFN_CSRCONNECT)(PWSTR, ULONG, PVOID, ULONG, PBOOLEAN);
+
+static void whp_restore_ctrl_routine(void)
+{
+    PFN_CSRCONNECT pConnect;
+    FARPROC pCtrl;
+    ULONG info[2];
+    WCHAR dir[64];
+    DWORD sid = 0;
+    BOOLEAN s2s = FALSE;
+    LONG st;
+    char dbg[128];
+
+    pConnect = (PFN_CSRCONNECT)GetProcAddress(GetModuleHandleA("ntdll.dll"),
+                                              "CsrClientConnectToServer");
+    pCtrl = GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CtrlRoutine");
+    if (!pConnect || !pCtrl)
+        return;
+    info[0] = (ULONG)pCtrl;
+    info[1] = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    if (sid)
+        _snwprintf(dir, sizeof(dir) / sizeof(dir[0]), L"\\Sessions\\%lu\\Windows", sid);
+    else
+        lstrcpyW(dir, L"\\Windows");
+    dir[sizeof(dir) / sizeof(dir[0]) - 1] = 0;
+    st = pConnect(dir, 1 /* BASESRV */, info, sizeof(info), &s2s);
+    _snprintf(dbg, sizeof(dbg), "NTVDM: WHP restored 32-bit CtrlRoutine %08lX, status %08lX\n",
+              info[0], (ULONG)st);
+    dbg[sizeof(dbg) - 1] = 0;
+    OutputDebugStringA(dbg);
+}
+
 void hypervvm_init(void)
 {
     static BOOL bInitialized = FALSE;
@@ -2327,6 +2370,7 @@ void hypervvm_init(void)
                        "Hypervisor' and 'Windows Hypervisor Platform' "
                        "enabled.  On older Windows (XP/7), pick a "
                        "different NTVDM backend.", GetLastError());
+    whp_restore_ctrl_routine();
 
     /* The 32-bit wrapper resolves its 64-bit entry-point pointers via
      * Heaven's Gate inside its own DllMain, but has no way to report
