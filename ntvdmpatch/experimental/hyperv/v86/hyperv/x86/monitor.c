@@ -140,6 +140,19 @@ extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 r
  * instead of 700x/s (slow music, laggy keys).  Well under one 700 Hz period. */
 #define INTWIN_LATE_US 500
 
+/* Real-mode sample playback through a fast IRQ0 (RealSound speech in Mean
+ * Streets: PIT 72 = 16.6 kHz, one PWM sample per tick).  The handler EOIs with
+ * IF=0, so the next tick can only be injected after its IRET -- and a guest
+ * that waits in a loop without exits then got one tick per PIT nudge (~350/s,
+ * speech 47x too slow, title screen "hung" for minutes).  Above this rate in
+ * real mode, arm the interrupt window at once and let the handler's port I/O
+ * take the fast path while IF=0 (nothing can be injected there anyway). */
+#ifndef WHP_RM_FASTPIT_COUNT
+#define WHP_RM_FASTPIT_COUNT (1193182UL / 2000)
+#endif
+static int g_rm_fastpit = 0;
+extern volatile ULONG g_TimerKeepBacklog;   /* timer.c */
+
 /* PIT-rate timer NUDGE thread (sound timing).  The 18 Hz heartbeat already
  * GENERATES the right tick count; the problem (PERF-TMR) is DELIVERY: the timer
  * IRQ is injected at the top of cpu_simulate, so when the guest goes compute-
@@ -1065,6 +1078,32 @@ void hyperv_cancel_run_if_running(void)
     hyperv_cancel_run();
 }
 
+/* Closing the console window runs CntrlHandler -> TerminateVDM on the console
+ * control thread while the CPU thread keeps running the guest: sound, video
+ * and finally the partition (cpu_terminate) were torn down under it and
+ * ntvdm.exe crashed on close.  Park the CPU thread at the top of its loop --
+ * outside WHvRunVirtualProcessor and every device handler -- first.  It never
+ * resumes; ExitProcess ends it.  A CPU thread stuck elsewhere (blocked in a
+ * BOP) is waited for 1 s at most, as before. */
+static volatile LONG g_exit_park = 0;
+static HANDLE        g_exit_parked = NULL;
+extern void (*host_terminate_park_hook)(void);   /* nt_reset.c */
+
+static void whp_park_cpu_for_exit(void)
+{
+    int i;
+
+    if (!g_cpu_simulate_tid || GetCurrentThreadId() == g_cpu_simulate_tid ||
+        !g_exit_parked)
+        return;
+    InterlockedExchange(&g_exit_park, 1);
+    for (i = 0; i < 50; i++) {
+        hyperv_cancel_run();
+        if (WaitForSingleObject(g_exit_parked, 20) == WAIT_OBJECT_0)
+            break;
+    }
+}
+
 #if WHP_PIT_TIMER_THREAD
 /* ------------------------------------------------------------------------
  *  PIT-rate timer NUDGE thread (WHP only).
@@ -1981,6 +2020,43 @@ static int hyperv_step_bp_for_next(void)
 
 /* nt_sbstream.c: SB IRQ latency statistics (NTVDM_SB_STATS), cheap no-op otherwise */
 void SbStreamNoteInject(ULONG vector);
+
+/* haxm_sync_vram() compares the whole aperture with its shadow (~12 us) and
+ * runs after every exit.  During fast-PIT real-mode sample playback that is
+ * ~33000 scans/s for exits that cannot have touched video memory -- the timer
+ * handler's OUT 42h/20h and the interrupt window after its IRET -- 40% of the
+ * time, so the IRQ0 rate fell short and the main program got no CPU (blank
+ * screen in Mean Streets).  For those exits scan at most once per ms. */
+#define WHP_RM_FASTPIT_SYNC_US 1000
+static BOOL whp_rm_fastpit_skip_sync(const WHV_RUN_VP_EXIT_CONTEXT *ex)
+{
+    static LONGLONG s_last, s_gap;
+    LARGE_INTEGER now;
+    BOOL quiet;
+
+    if (!g_rm_fastpit)
+        return FALSE;
+    if (ex->ExitReason == WHvRunVpExitReasonX64InterruptWindow) {
+        quiet = TRUE;
+    } else if (ex->ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
+               !ex->IoPortAccess.AccessInfo.StringOp) {
+        UINT16 p = ex->IoPortAccess.PortNumber;
+        quiet = p == 0x20 || p == 0x21 || (p >= 0x40 && p <= 0x43) || p == 0x61;
+    } else {
+        quiet = FALSE;
+    }
+    QueryPerformanceCounter(&now);
+    if (!s_gap) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        s_gap = f.QuadPart * WHP_RM_FASTPIT_SYNC_US / 1000000;
+        if (!s_gap) s_gap = 1;
+    }
+    if (quiet && now.QuadPart - s_last < s_gap)
+        return TRUE;
+    s_last = now.QuadPart;
+    return FALSE;
+}
 
 BOOL hyperv_inject_interrupt(uint32_t vector)
 {
@@ -4574,10 +4650,19 @@ cpu_simulate(
      * timer / event / com / mouse worker threads) can tell when to
      * issue WHvCancelRunVirtualProcessor to wake us out of HLT. */
     g_cpu_simulate_tid = GetCurrentThreadId();
+    if (!g_exit_parked)
+        g_exit_parked = CreateEventA(NULL, TRUE, FALSE, NULL);
+    host_terminate_park_hook = whp_park_cpu_for_exit;
 
     while (ContinueExecution) {
         WHV_RUN_VP_EXIT_CONTEXT exit = {0};
         HRESULT hr;
+
+        if (g_exit_park) {               /* VDM shutting down on another thread */
+            SetEvent(g_exit_parked);
+            for (;;)
+                Sleep(INFINITE);
+        }
 
         ASSERT(InterlockedIncrement(&NumTasks) == 0);
 
@@ -4708,7 +4793,8 @@ cpu_simulate(
                     s_if0_pend_since = now.QuadPart;
                 if (s_if0_pend_streak < INTWIN_STUCK_ITERS)
                     s_if0_pend_streak++;
-                late = (now.QuadPart - s_if0_pend_since) >= s_late_qpc;
+                late = (now.QuadPart - s_if0_pend_since) >= s_late_qpc ||
+                       g_rm_fastpit;
             } else {
                 s_if0_pend_streak = 0;
             }
@@ -4771,6 +4857,11 @@ cpu_simulate(
             haxmvm_panic("WHvRunVirtualProcessor failed (0x%08X)", hr);
         g_exit_guest_pm = exit.VpContext.ExecutionState.Cr0Pe &&
                           !(exit.VpContext.Rflags & 0x20000);
+        {
+            unsigned long p0 = GetTimer0InitialCount();
+            g_rm_fastpit = !g_exit_guest_pm && p0 != 0 && p0 < WHP_RM_FASTPIT_COUNT;
+            g_TimerKeepBacklog = g_rm_fastpit;
+        }
 #if WHP_DELAYED_IRQ_POLL
         /* Timed IRQ delays only for protected-mode (DPMI/extender) guests.
          * Real-mode games (SkyRoads 180 Hz, Wolf3D 700 Hz) run better with the
@@ -4812,7 +4903,7 @@ cpu_simulate(
             video_strategy_autodetect();
             /* Strategy 3 skips the flat-aperture sync/blit -- the display comes
              * from the CVIDC native refresh instead (like CCPU). */
-            if (g_video_strategy != 3)
+            if (g_video_strategy != 3 && !whp_rm_fastpit_skip_sync(&exit))
                 haxm_sync_vram();
         }
 
@@ -4826,13 +4917,39 @@ cpu_simulate(
          * I/O and any access without a trustworthy instruction length. */
         if (WHP_IO_FASTPATH
             && exit.ExitReason == WHvRunVpExitReasonX64IoPortAccess
-            && !(*pNtVDMState & VDM_INTERRUPT_PENDING)
+            && (!(*pNtVDMState & VDM_INTERRUPT_PENDING) ||
+                (g_rm_fastpit && !(exit.VpContext.Rflags & 0x200)))
             && !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED)
             && !g_retf_on_next_exit
             && hyperv_io_fastpath(&exit)) {
             hyperv_vga_io_done(&exit.IoPortAccess);
+            if (*pNtVDMState & VDM_INTERRUPT_PENDING)
+                hyperv_arm_interrupt_window(1);   /* fast-PIT RM, IF=0: catch the IRET */
             io_fast_prev = 1;
             continue;        /* -> top of loop -> goto run_vcpu (no push/fetch) */
+        }
+
+        /* Interrupt-window fast path for real-mode fast-PIT sample playback
+         * (see WHP_RM_FASTPIT_COUNT): the window opened after the IRQ0
+         * handler's IRET, inject the next tick without the full register
+         * fetch/push.  DispatchInterrupts reads only IF and the interrupt
+         * shadow from `state` (refreshed here from the exit context);
+         * RmHwIntRedirect fetches everything itself before it touches state.
+         * The next slow exit fetches all registers before using them. */
+        if (exit.ExitReason == WHvRunVpExitReasonX64InterruptWindow
+            && g_rm_fastpit
+            && !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED)
+            && !g_retf_on_next_exit) {
+            g_intwin_armed = 0;           /* WHP consumed the notification */
+            state._rflags = exit.VpContext.Rflags;
+            state._interruptibility_state.raw = 0;
+            state._interruptibility_state.movss_blocking =
+                exit.VpContext.ExecutionState.InterruptShadow ? 1 : 0;
+            tunnel->_exit_status = HAX_EXIT_INTERRUPT;
+            if (*pNtVDMState & VDM_INTERRUPT_PENDING)
+                DispatchInterrupts();
+            io_fast_prev = 1;
+            continue;
         }
 
         /* Mouse INT 33h BOP fast path -- same eligibility and continuation as

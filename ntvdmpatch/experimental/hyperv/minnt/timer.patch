@@ -19,7 +19,16 @@
 > #define TIMER_POLL_DELAY() \
 >     (EoiPending + EoiIntsPending > TimerBatch ? timer_delay_size / 2 : timer_delay_size)
 > #endif
-428a447,508
+111a130,137
+> #ifdef HAXM
+> /* Set by the WHP monitor while a real-mode guest runs the PIT faster than
+>  * 2 kHz (sample playback from IRQ0, e.g. RealSound).  TimerEoiHook then keeps
+>  * the tick backlog instead of dropping it: a 16.6 kHz batch takes longer to
+>  * deliver than the gap to the next heartbeat, so dropping lost every other
+>  * batch and the speech played at half speed. */
+> volatile ULONG g_TimerKeepBacklog = 0;
+> #endif
+428a455,516
 > #if defined(NTVDM) && defined(HAXM)
 > extern void GetPerfCounterUsecs(struct host_timeval *time, PLARGE_INTEGER pliTime);
 > 
@@ -82,11 +91,11 @@
 > }
 > #endif /* NTVDM && HAXM */
 > 
-1036a1117,1119
+1036a1125,1127
 > #ifdef HAXM
 >         unsigned long oldModulo = pcu->initialCount;
 > #endif
-1066a1150,1157
+1066a1158,1165
 > #ifdef HAXM
 >             /* ... but not when the same count is merely re-armed.  The
 >              * heartbeat queues a burst of IRQ0s (18.2 Hz on HAXM/WHP), and
@@ -95,16 +104,16 @@
 >              * -> 8-60 IRQ0/s instead of 72.8, game in slow motion. */
 >             if (modulo != oldModulo)
 > #endif
-1110a1202,1205
+1110a1210,1213
 > #ifdef HAXM
 >         if (pcu == &timers[0])
 >             countread = timer0_bda_synced_count(countread);
 > #endif
-2042a2138,2140
+2042a2146,2148
 > #ifdef HAXM
 >     TimerBatch = n > 0 ? (ULONG)n : 1;
 > #endif
-2175a2274,2282
+2175a2282,2290
 > #ifdef HAXM
 >         /* Timed delays: catch up when behind (see TimerBatch). */
 >         if (g_DelayIrqPollMode)
@@ -114,7 +123,7 @@
 >                                   );
 >         else
 > #endif
-2186a2294,2339
+2186a2302,2356
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -160,10 +169,19 @@
 >                 EoiPending = EoiIntsPending;
 >                 }
 >             }
+>         else if (g_TimerKeepBacklog) {
+>             if (host_DelayHwInterrupt(CPU_TIMER_INT,
+>                                       EoiIntsPending,
+>                                       timer_delay_size
+>                                       ))
+>                {
+>                 EoiPending = EoiIntsPending;
+>                 }
+>             }
 > #else
-2193a2347
+2193a2364
 > #endif
-2306a2461,2470
+2306a2478,2487
 > #ifdef HAXM
 >                             /* Timed delays (WHP): spread this heartbeat's n
 >                              * ticks over 9/10 of the interval, i.e. close to
@@ -326,3 +344,15 @@
 >            }
 >        host_ica_unlock();
 >        }
+--- NT4\private\mvdm\softpc.new\host\src\nt_reset.c
++++ nt\private\mvdm\softpc.new\host\src\nt_reset.c
+435a436,441
+> /* Set by a CPU backend whose CPU thread keeps running while another thread
+>  * (the console control handler) shuts the VDM down; called first so the
+>  * backend can park its CPU thread outside the hypervisor before the devices
+>  * and the partition go away (WHP). */
+> void (*host_terminate_park_hook)(void) = NULL;
+> 
+437a444,445
+>     if (host_terminate_park_hook)
+>         host_terminate_park_hook();
