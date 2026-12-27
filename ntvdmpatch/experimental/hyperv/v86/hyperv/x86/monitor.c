@@ -2029,6 +2029,17 @@ void SbStreamNoteInject(ULONG vector);
  * time, so the IRQ0 rate fell short and the main program got no CPU (blank
  * screen in Mean Streets).  For those exits scan at most once per ms. */
 #define WHP_RM_FASTPIT_SYNC_US 1000
+/* I/O exits on the DAC ports (3C6h-3C9h) need no sync: the palette does not
+ * change how video memory is written or read -- the screen is painted with
+ * whatever palette is current -- and a palette upload is 768 accesses
+ * (Tubular Worlds fades: one per frame, each paying the aperture compare). */
+static BOOL whp_exit_is_dac_io(const WHV_RUN_VP_EXIT_CONTEXT *ex)
+{
+    return ex->ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
+           ex->IoPortAccess.PortNumber >= 0x3C6 &&
+           ex->IoPortAccess.PortNumber <= 0x3C9;
+}
+
 static BOOL whp_rm_fastpit_skip_sync(const WHV_RUN_VP_EXIT_CONTEXT *ex)
 {
     static LONGLONG s_last, s_gap;
@@ -3268,6 +3279,57 @@ static void vi_set_seg(WHV_REGISTER_NAME nm, segment_desc_t *s, USHORT sel)
 #define LDT_SIZE 0x1FFF                    /* inc/dpmi.h */
 #endif
 static BOOL  vi_io_ok;                    /* PM: CPL <= IOPL, IN/OUT/CLI/STI allowed */
+
+/* Continuation after a string OUT exit (see the I/O exit path): the guest
+ * code after OUTSB runs on in the interpreter -- Tubular Worlds' palette
+ * upload is 768 single OUTSB (outsb/outsb/outsb/dec cl/jnz), one exit each.
+ * That only pays off when the run reaches more port I/O, so each port keeps a
+ * credit: a run without port I/O lowers it, one with port I/O raises it, and
+ * a port at 0 is retried after VI_IOC_COOL further exits. */
+static BOOL   vi_io_mode;                 /* this run continues after an I/O exit */
+static ULONG  vi_io_ops;                  /* IN/OUT done by the current run */
+#define VI_IOC_START 4
+#define VI_IOC_MAX   8
+#define VI_IOC_COOL  4096
+static BYTE   s_vi_io_credit[0x400];      /* credit + 1; 0 = port not seen yet */
+static USHORT s_vi_io_cool[0x400];
+
+static BOOL vi_io_cont_want(USHORT port)
+{
+    BYTE *c = &s_vi_io_credit[port & 0x3FF];
+
+    if (*c == 0)
+        *c = 1 + VI_IOC_START;
+    if (*c > 1)
+        return TRUE;
+    if (++s_vi_io_cool[port & 0x3FF] >= VI_IOC_COOL) {
+        s_vi_io_cool[port & 0x3FF] = 0;
+        *c = 2;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void vi_io_cont_result(USHORT port, ULONG ops)
+{
+    BYTE *c = &s_vi_io_credit[port & 0x3FF];
+
+    if (ops)
+        *c = (BYTE)((*c + 2 > 1 + VI_IOC_MAX) ? 1 + VI_IOC_MAX : *c + 2);
+    else if (*c > 1)
+        (*c)--;
+}
+
+/* With the aperture flat (possible only in vi_io_mode), a video port access
+ * needs the flat copy reconciled first, as the exit path does -- except the
+ * DAC (see whp_exit_is_dac_io) and the status register. */
+static void vi_io_sync(USHORT port)
+{
+    if (vi_io_mode && !haxm_vram_is_trapped() &&
+        port >= 0x3B0 && port <= 0x3DF &&
+        (port < 0x3C6 || port > 0x3C9) && port != 0x3DA && port != 0x3BA)
+        haxm_sync_vram();
+}
 static DWORD vi_ram_page = 0xFFFFFFFFu;   /* last extended page seen as RAM */
 extern half_word sas_memory_type(ULONG addr);   /* sas.c */
 #define VI_SAS_RAM 0                      /* SAS_RAM in both sas.h variants */
@@ -3384,6 +3446,11 @@ static int vi_mem_kind(DWORD lin, int sz)
         }
         return 0;
     }
+    /* After an I/O exit the aperture may be flat: the guest's view is the
+     * flat copy then, which only haxm_sync_vram() reconciles -- leave VRAM
+     * accesses to the guest. */
+    if (vi_io_mode && !haxm_vram_is_trapped())
+        return 0;
     if (lin >= 0xA0000u && end <= 0xBFFFFu &&
         ((lin >= (DWORD)gvi_pc_low_regen && end <= (DWORD)gvi_pc_high_regen) ||
          haxm_vram_is_trapped()))
@@ -3411,6 +3478,8 @@ static void vi_wr(DWORD lin, int sz, DWORD v, int kind)
 static DWORD vi_port_in(USHORT port, int sz)
 {
     DWORD v = 0;
+    vi_io_sync(port);
+    vi_io_ops++;
     tunnel->_exit_status  = HAX_EXIT_IO;
     tunnel->io._port      = port;
     tunnel->io._size      = (uint16_t)sz;
@@ -3424,6 +3493,8 @@ static DWORD vi_port_in(USHORT port, int sz)
 }
 static void vi_port_out(USHORT port, int sz, DWORD v)
 {
+    vi_io_sync(port);
+    vi_io_ops++;
     tunnel->_exit_status  = HAX_EXIT_IO;
     tunnel->io._port      = port;
     tunnel->io._size      = (uint16_t)sz;
@@ -3633,6 +3704,7 @@ static ULONG vram_interp_run(void)
                 goto stop_op;
             case 0xE4: case 0xE5: case 0xE6: case 0xE7:
             case 0xEC: case 0xED: case 0xEE: case 0xEF:
+            case 0x6E: case 0x6F:
             case 0xFA: case 0xFB:
                 if (!vi_io_ok) goto stop_op;
                 break;
@@ -3830,6 +3902,42 @@ static ULONG vram_interp_run(void)
             stop_str:
                 /* first element not executable: if nothing done yet treat
                  * as a normal stop, else resume the REP at this element */
+                ip = ip0;
+                goto stop_mem_noip;
+            }
+
+            /* ---- OUTSB / OUTSW, also REP (palette uploads) ---- */
+            case 0x6E: case 0x6F: {
+                int    step;
+                USHORT cnt, port = VI_R16(2);
+                DWORD  sbase = (seg != 0xFFFFFFFF) ? seg : ds;
+                sz   = (op & 1) ? 2 : 1;
+                step = (ef & 0x400u) ? -sz : sz;
+                cnt  = rep ? VI_R16(1) : 1;
+                while (cnt) {
+                    USHORT si = VI_R16(6);
+                    int ks;
+                    if (si > 0xFFFF - (sz - 1) || !(ks = vi_mem_kind(sbase + si, sz)))
+                        goto stop_outs;
+                    vi_port_out(port, sz, vi_rd(sbase + si, sz, ks));
+                    VI_R16(6) = (USHORT)(si + step);
+                    cnt--;
+                    if (rep) VI_R16(1) = cnt;
+                    n++;
+                    if (port >= 0x3C0 && port <= 0x3CF && !(port >= 0x3C6 && port <= 0x3C9)) {
+                        haxm_vram_reeval_trap();    /* as for OUT */
+                        if (!vi_io_mode && !haxm_vram_is_trapped()) {
+                            if (rep && cnt) ip = ip0;
+                            goto out;
+                        }
+                    }
+                    if (rep && cnt && (n >= VI_BUDGET || (*pNtVDMState & VDM_INTERRUPT_PENDING))) {
+                        ip = ip0;               /* resume the REP natively */
+                        goto out;
+                    }
+                }
+                break;
+            stop_outs:
                 ip = ip0;
                 goto stop_mem_noip;
             }
@@ -4905,7 +5013,8 @@ cpu_simulate(
             video_strategy_autodetect();
             /* Strategy 3 skips the flat-aperture sync/blit -- the display comes
              * from the CVIDC native refresh instead (like CCPU). */
-            if (g_video_strategy != 3 && !whp_rm_fastpit_skip_sync(&exit))
+            if (g_video_strategy != 3 && !whp_exit_is_dac_io(&exit) &&
+                !whp_rm_fastpit_skip_sync(&exit))
                 haxm_sync_vram();
         }
 
@@ -5158,6 +5267,20 @@ cpu_simulate(
             }
             MARK(REG_GROUP_GPRS);
             hyperv_vga_io_done(io);
+#if WHP_VRAM_INTERP
+            /* String OUT: continue the guest code in the interpreter (see
+             * vi_io_mode) -- the full state is here already. */
+            if (io->AccessInfo.StringOp && io->AccessInfo.IsWrite &&
+                !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED) &&
+                !g_retf_on_next_exit &&
+                vi_io_cont_want(io->PortNumber)) {
+                vi_io_mode = TRUE;
+                vi_io_ops = 0;
+                (void)vram_interp_run();
+                vi_io_cont_result(io->PortNumber, vi_io_ops);
+                vi_io_mode = FALSE;
+            }
+#endif
 
             /* If YODA is single-stepping, notify the per-instruction
              * trace machinery here.  IO exits don't go through the #DB
