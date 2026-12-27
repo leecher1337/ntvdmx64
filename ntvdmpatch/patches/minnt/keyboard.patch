@@ -1,0 +1,69 @@
+--- NT4\private\mvdm\softpc.new\host\src\nt_event.c
++++ nt\private\mvdm\softpc.new\host\src\nt_event.c
+209a210,247
+> //
+> // Both Shift keys held, one let go: Windows sends no key up for the first
+> // one released (only for the second, once both are up), so the VDM kept that
+> // Shift down -- Epic Pinball's flipper stayed up until the key was pressed
+> // again.  While both are down the event thread polls the physical state,
+> // and after any Shift up the other one is checked: a Shift the user no
+> // longer holds is released.  Pastes never hold both Shift keys, so their
+> // synthetic Shift events are not affected.  Caller holds the kbd mutex.
+> //
+> #define SHIFT_KEY_LEFT   44             // AT key numbers (nt_keycd.c)
+> #define SHIFT_KEY_RIGHT  57
+> #define SHIFT_POLL_100NS (-150000)      // 15 ms, relative
+> static KEY_EVENT_RECORD ShiftUpLeft  = { FALSE, 1, VK_SHIFT, 0x2a, 0, 0};
+> static KEY_EVENT_RECORD ShiftUpRight = { FALSE, 1, VK_SHIFT, 0x36, 0, 0};
+> 
+> static BOOL BothShiftsDown(void)
+> {
+>     return IsKeyDown(SHIFT_KEY_LEFT) && IsKeyDown(SHIFT_KEY_RIGHT);
+> }
+> 
+> static void ReleaseUnheldShifts(void)
+> {
+>     BOOL released = FALSE;
+> 
+>     if (IsKeyDown(SHIFT_KEY_LEFT) && !(GetAsyncKeyState(VK_LSHIFT) & 0x8000))
+>     {
+>         nt_key_up_action(&ShiftUpLeft);
+>         released = TRUE;
+>     }
+>     if (IsKeyDown(SHIFT_KEY_RIGHT) && !(GetAsyncKeyState(VK_RSHIFT) & 0x8000))
+>     {
+>         nt_key_up_action(&ShiftUpRight);
+>         released = TRUE;
+>     }
+>     if (released && !IsKeyDown(SHIFT_KEY_LEFT) && !IsKeyDown(SHIFT_KEY_RIGHT))
+>         ToggleKeyState &= ~SHIFT_PRESSED;
+> }
+> 
+459a498
+>     LARGE_INTEGER ShiftPoll;
+476a516
+>     ShiftPoll.QuadPart = SHIFT_POLL_100NS;
+488c528
+<                                           NULL
+---
+>                                           BothShiftsDown() ? &ShiftPoll : NULL
+521a562,574
+>         else if (status == STATUS_TIMEOUT)
+>         {
+>             //
+>             // Both Shift keys down: see ReleaseUnheldShifts
+>             //
+>             if (WaitKbdHdw(0xffffffff))
+>             {
+>                 return (0);
+>             }
+>             ReleaseUnheldShifts();
+>             HostReleaseKbd();
+>             continue;
+>         }
+1149a1203,1207
+> 
+>         if (KeyEvent->wVirtualKeyCode == VK_SHIFT)
+>         {
+>             ReleaseUnheldShifts();
+>         }

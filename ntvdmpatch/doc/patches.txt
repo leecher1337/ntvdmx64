@@ -132,6 +132,13 @@ jpntext.patch       - JAPAN/KOREA text rendering on a non-MONITOR build: four
                       other "character" it handed back was EGA plane 2/3
                       junk; it now takes that arm, which does nothing in US
                       mode exactly as on the RISC builds it was written for.
+keyboard.patch      - With both Shift keys held, Windows sends no key up for the
+                      first one released (only for the second, once both are
+                      up), so the VDM kept that Shift down - e.g. a flipper in
+                      Epic Pinball stuck up until the key was pressed again.
+                      While both are down, the event thread polls the physical
+                      state (GetAsyncKeyState) and releases a Shift the user
+                      no longer holds; also checked after any Shift key up.
 makefiles.patch     - This is a CRUDE HACK(!) for the Makefiles of NTVDM to
                       forcefully compile a CCPU (emulated) Version without
                       MONITOR on i386. We should definitely fix them, i.e. 
