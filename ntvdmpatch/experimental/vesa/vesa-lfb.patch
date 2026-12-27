@@ -1315,6 +1315,38 @@
 <         ref_data_ptr += get_offset_per_line();
 ---
 >         ref_data_ptr += source_bpl;
+--- NT4\private\mvdm\softpc.new\host\src\sim32.c
++++ nt\private\mvdm\softpc.new\host\src\sim32.c
+112c112
+< BOOL SetVideoMemory(ULONG iaddr)
+---
+> BOOL SetVideoMemory(ULONG iaddr, ULONG size)
+119a120,132
+>    //
+>    // Write back only the range the caller flushes.  Writing everything
+>    // from iaddr to the end of the scratch buffer (BFFFF) re-stored up to
+>    // 128K of unchanged video memory through the current write mode, and
+>    // in mode 13h the range spans A0000 (video) and B0000-BFFFF (another
+>    // memory type), which the HAXM/WHP sas_PWS treated as an unknown type
+>    // and dropped into YODA (Blues Brothers' intro BlockReads a picture
+>    // straight into A000:0000).
+>    //
+>    if (size > VID_BUFF_SIZE - VideoOffset) {
+>        size = VID_BUFF_SIZE - VideoOffset;
+>        }
+> 
+122c135
+<               VID_BUFF_SIZE - VideoOffset
+---
+>               size
+194c207
+<         if (IsVideoMemory(iaddr) && !SetVideoMemory(iaddr)) {
+---
+>         if (IsVideoMemory(iaddr) && !SetVideoMemory(iaddr, (ULONG)size)) {
+268c281
+<     if (IsVideoMemory(iaddr) && !SetVideoMemory(iaddr)) {
+---
+>     if (IsVideoMemory(iaddr) && !SetVideoMemory(iaddr, (ULONG)size)) {
 --- NT4\private\mvdm\v86\haxm\x86\sas.c
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
 71a72
@@ -1416,6 +1448,15 @@
 > 					}
 1240a1328
 > 	host_vram_bank_hook = vram_bank_hook;
+3230a3319,3326
+> 			break;
+> 
+> 		case SAS_DANGEROUS:
+> 			/* The range spans memory types (e.g. A0000-BFFFF in mode 13h:
+> 			 * video, then another type): store byte by byte so every byte
+> 			 * goes to its own type, as sas_PRS does for reads. */
+> 			for (i = 0; i < Length; i++)
+> 				sas_PW8(Destination + i, Source[i]);
 --- NT4\private\mvdm\v86\hyperv\x86\sas.c
 +++ nt\private\mvdm\v86\hyperv\x86\sas.c
 46a47
@@ -1512,3 +1553,12 @@
 > 
 1307a1390
 > 	host_vram_bank_hook = vram_bank_hook;
+3312a3396,3403
+> 			break;
+> 
+> 		case SAS_DANGEROUS:
+> 			/* The range spans memory types (e.g. A0000-BFFFF in mode 13h:
+> 			 * video, then another type): store byte by byte so every byte
+> 			 * goes to its own type, as sas_PRS does for reads. */
+> 			for (i = 0; i < Length; i++)
+> 				sas_PW8(Destination + i, Source[i]);
