@@ -490,7 +490,7 @@
 > LOCAL	ULONG	disp_last_paint = 0;		/* GetPerfCounter() of last update */
 > LOCAL	ULONG	vga_raster_start = 0;		/* RefreshStartTime of vga_ipstat1_inb */
 > #endif /* NTVDM */
-458a482,491
+458a482,503
 > /* Set once the guest selects a read plane (GC4) in unchained 256-colour mode;
 >  * reset when chain 4 toggles (mode switch, as for the per-plane detector).
 >  * Mode-X engines that save and restore what lies under a sprite read it plane
@@ -501,19 +501,32 @@
 >  * then on: dropping the trap again between frames made the next reads see the
 >  * flat buffer's fill bytes (black/white blocks). */
 > LOCAL int vga_rdmap_seen = 0;
-1198a1232
+> /* Set once the HAXM/WHP flat-aperture sync sees an unchained 256-colour game
+>  * load the latches by writing one VRAM byte and reading it back before it
+>  * selects a latch/ALU state (noteVramLatchLoad, called from sas.c); reset like
+>  * vga_rdmap_seen.  Blues Brothers (Titus) draws its 16-colour tiles with
+>  * rotate 4 + AND and Bit Mask 0Fh: the palette bank in the high nibble comes
+>  * from latches loaded by "mov [ffff],bank<<4|0Fh; mov al,[ffff]" in the plain
+>  * state.  On the flat aperture that read never reaches CVIDC, so the latches
+>  * kept a stale bank (tiles in wrong colours, black where the bank was 0xF: an
+>  * 0xFF store is the self-heal "consumed" marker and is never forwarded).
+>  * getVramLatchTrap() keeps such a game trapped from then on, so every later
+>  * latch load goes through CVIDC. */
+> LOCAL int vga_latchload_seen = 0;
+1198a1244,1245
 > 		vga_rdmap_seen = 0;
-1561a1596,1599
+> 		vga_latchload_seen = 0;
+1561a1609,1612
 > #ifdef NTVDM
 > 							disp_hold_paint = TRUE;		/* panning may follow */
 > 							disp_hold_time = GetPerfCounter();
 > #endif
-1598a1637,1640
+1598a1650,1653
 > #ifdef NTVDM
 > 						disp_hold_paint = TRUE;		/* panning may follow */
 > 						disp_hold_time = GetPerfCounter();
 > #endif
-1667a1710,1740
+1667a1723,1753
 > #ifdef V7VGA
 > 					/*
 > 					 * Any write here abandons a VBE 2.0 framebuffer mode.
@@ -545,15 +558,26 @@
 > 						flag_mode_change_required();
 > 					}
 > #endif /* V7VGA */
-2100a2174
+2100a2187
 > 
-2111a2186,2187
+2111a2199,2200
 > 	if (get_256_colour_mode() && !get_chain4_mode())
 > 		vga_rdmap_seen = 1;
-2440a2517,2518
-> 	if (vga_rdmap_seen && !get_chain4_mode())
+2440a2530,2531
+> 	if ((vga_rdmap_seen || vga_latchload_seen) && !get_chain4_mode())
 > 		return 1;
-2527a2606,2629
+2450a2542,2551
+> /* sas.c (HAXM/WHP): the guest loaded the latches with a write+read on the
+>  * flat aperture just before selecting a latch state; see vga_latchload_seen. */
+> GLOBAL VOID noteVramLatchLoad IFN0()
+> {
+> #ifndef NEC_98
+> 	if (get_256_colour_mode() && !get_chain4_mode())
+> 		vga_latchload_seen = 1;
+> #endif  //NEC_98
+> }
+> 
+2527a2629,2652
 > #ifdef NTVDM
 > /* TRUE while a screen update should wait: the start address changed and the
 >  * panning that goes with it has not been written yet, until the end of the
@@ -578,13 +602,13 @@
 > }
 > #endif /* NTVDM */
 > 
-2607a2710
+2607a2733
 >    vga_raster_start = RefreshStartTime;	/* raster phase for vga_display_paint_held */
-2965a3069,3071
+2965a3092,3094
 > #ifdef NTVDM
 > 			disp_hold_paint = FALSE;	/* start address and panning complete */
 > #endif
-3543a3650,3665
+3543a3673,3688
 > }
 > 
 > /* Horizontal pel panning for the 256-colour renderers (nt_vga.c), in source
@@ -1295,7 +1319,19 @@
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
 71a72
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-619a621,656
+610a612,622
+> extern void noteVramLatchLoad(void); /* vga_prts.c: latch load seen, keep unchained 256 trapped */
+> 
+> /* Bytes the flat-path sync of the current exit forwarded to CVIDC, and the
+>  * last one's address.  When a latch-only trap arms right after a sync that
+>  * forwarded exactly one byte, the guest has just loaded the latches the
+>  * usual way -- store a byte with Map Mask 0Fh, read it back -- and the read
+>  * hit the flat buffer instead of CVIDC (Blues Brothers, see vga_prts.c
+>  * vga_latchload_seen).  vram_apply_mapping() then repeats that read through
+>  * CVIDC.  Reset at the start of every sync. */
+> static DWORD    s_sync_fwd_count = 0;
+> static sys_addr s_sync_fwd_addr  = 0;
+619a632,667
 > 
 > /* A banked SVGA window (VESA/V7 256-colour, e.g. GVFM) moved to another
 >  * bank (ega_prts.c set_banking -> host_vram_bank_hook).  The guest reads and
@@ -1332,7 +1368,17 @@
 >     memcpy((PBYTE)haxm_videocmp_copy,
 >            getPtrToPhysAddrByte(gvi_pc_low_regen), vram_size);
 > }
-859a897,917
+741a790,798
+>     /* A latch-only trap arms right after this exit's sync forwarded a single
+>      * byte: the guest wrote it and read it back to load the latches.  Repeat
+>      * the read through CVIDC (loads the latches) and keep the game trapped. */
+>     if (want_trap && !want_planar && !s_vram_trapped && !force &&
+>         s_sync_fwd_count == 1 && lo == s_vram_map_lo && size == s_vram_map_size) {
+>         (void)(*read_pointers.b_read)((ULONG)s_sync_fwd_addr);
+>         noteVramLatchLoad();
+>     }
+>     s_sync_fwd_count = 0;
+859a917,937
 > 	/* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
 > 	 * this aperture: the guest writes its pixels to plain RAM with no VM exit,
 > 	 * so the shadow scan below cannot see them and any_changed would stay
@@ -1354,13 +1400,49 @@
 > 		return;
 > 	}
 > 
-1240a1299
+894a973
+> 	s_sync_fwd_count = 0;
+993a1073
+> 					{
+994a1075,1077
+> 						s_sync_fwd_count++;
+> 						s_sync_fwd_addr = gvi_pc_low_regen + i + j;
+> 					}
+1006a1090
+> 					{
+1007a1092,1094
+> 						s_sync_fwd_count++;
+> 						s_sync_fwd_addr = gvi_pc_low_regen + i + j;
+> 					}
+1240a1328
 > 	host_vram_bank_hook = vram_bank_hook;
 --- NT4\private\mvdm\v86\hyperv\x86\sas.c
 +++ nt\private\mvdm\v86\hyperv\x86\sas.c
 46a47
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-777a779,797
+568a570,580
+> /* Bytes the flat-path sync of the current exit forwarded to CVIDC, and the
+>  * last one's address.  When a latch-only trap arms right after a sync that
+>  * forwarded exactly one byte, the guest has just loaded the latches the
+>  * usual way -- store a byte with Map Mask 0Fh, read it back -- and the read
+>  * hit the flat buffer instead of CVIDC (Blues Brothers, see vga_prts.c
+>  * vga_latchload_seen).  vram_apply_mapping() then repeats that read through
+>  * CVIDC.  Reset at the start of every sync. */
+> static DWORD s_sync_fwd_count = 0;
+> static DWORD s_sync_fwd_addr  = 0;
+> #define SYNC_FWD_NOTE(a) (s_sync_fwd_count++, s_sync_fwd_addr = (DWORD)(a))
+> 
+641a654
+>                         SYNC_FWD_NOTE(gpa + b);
+658a672
+>                             SYNC_FWD_NOTE(gpa + b);
+673a688
+>                             SYNC_FWD_NOTE(gpa + b);
+730a746
+> extern void noteVramLatchLoad(void); /* vga_prts.c: latch load seen, keep unchained 256 trapped */
+764a781
+>     s_sync_fwd_count = 0;
+777a795,813
 >     /* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
 >      * this aperture: the guest writes its pixels to plain RAM with no VM exit,
 >      * so the shadow scan below cannot see them and any_changed would stay
@@ -1380,7 +1462,7 @@
 >         return;
 >     }
 > 
-904a925,960
+904a941,976
 > 
 > /* A banked SVGA window (VESA/V7 256-colour, e.g. GVFM) moved to another
 >  * bank (ega_prts.c set_banking -> host_vram_bank_hook).  The guest reads and
@@ -1417,5 +1499,16 @@
 >     memcpy((PBYTE)haxm_videocmp_copy,
 >            getPtrToPhysAddrByte(gvi_pc_low_regen), vram_size);
 > }
-1307a1364
+993a1066,1075
+>     /* A latch-only trap arms right after this exit's sync forwarded a single
+>      * byte: the guest wrote it and read it back to load the latches.  Repeat
+>      * the read through CVIDC (loads the latches) and keep the game trapped. */
+>     if (want_trap && !want_planar && !s_vram_trapped && s_sync_fwd_count == 1 &&
+>         lo == s_vram_map_lo && size == s_vram_map_size) {
+>         (void)(*read_pointers.b_read)((ULONG)s_sync_fwd_addr);
+>         noteVramLatchLoad();
+>     }
+>     s_sync_fwd_count = 0;
+> 
+1307a1390
 > 	host_vram_bank_hook = vram_bank_hook;
