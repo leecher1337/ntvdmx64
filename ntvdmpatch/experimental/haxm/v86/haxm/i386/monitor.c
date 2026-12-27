@@ -82,6 +82,7 @@ static DWORD g_fastmmio_burst = 0;
 #endif
 #if HAXM_VRAM_INTERP
 extern BOOL g_haxm_mmio_done_exit;
+extern BOOL g_haxm_io_done_exit;
 #endif
 
 /* I/O hot path: EventVdmIo()/EventVdmStringIo() work purely from tunnel->io +
@@ -237,6 +238,17 @@ DWORD         g_cpu_simulate_tid = 0;
  * Worlds runs a whole frame per IRQ0 and re-arms the PIT from the handler, so
  * the untimed heartbeat burst collapsed to one frame per 55 ms. */
 #define HAXM_RM_PACED_MIN_COUNT (1193182UL / 100)
+/* Real-mode guest running the PIT faster than 2 kHz (sample playback from
+ * IRQ0): timer.c keeps the IRQ0 tick backlog instead of dropping it, as on
+ * WHP (WHP_RM_FASTPIT_COUNT).  Dropping lost every other heartbeat batch:
+ * Blues Brothers' intro got ~6100 of 12175 IRQ0/s, its SB direct-DAC music
+ * an octave low at half tempo.  Only with a driver that has
+ * HAX_CAP_IO_DONE_EXIT: without it the intro's handler (five port accesses
+ * per tick, one VM exit each) took longer than a tick, the kept backlog
+ * was delivered back to back and the rest of the program -- the picture --
+ * never ran.  Dropping at least leaves it half the CPU. */
+#define HAXM_RM_FASTPIT_COUNT (1193182UL / 2000)
+extern volatile ULONG g_TimerKeepBacklog;               /* timer.c  */
 #if HAXM_DELAYED_IRQ_POLL
 extern volatile ULONG g_DelayIrqPollMode;               /* nt_eoi.c */
 extern void host_DelayHwInterruptPoll(void);            /* nt_eoi.c */
@@ -249,6 +261,23 @@ HANDLE WINAPI CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWOR
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 static HANDLE g_irqpoll_thread = NULL;
+static HANDLE volatile g_irqpoll_timer = NULL;
+extern volatile ULONG g_TimerIrq0Gap;                   /* timer.c  */
+extern void (*g_DelayIrqRearmHook)(LONG DueUs);         /* nt_eoi.c */
+
+/* nt_eoi.c set a deadline (timer.c g_TimerIrq0Gap) while the poll thread may
+ * be idling for up to 20 ms: move its timer to the new deadline -- a wait in
+ * progress then ends at that time. */
+static void haxm_irqpoll_rearm(LONG due_us)
+{
+    HANDLE h = g_irqpoll_timer;
+    LARGE_INTEGER t;
+
+    if (!h)
+        return;
+    t.QuadPart = -(LONGLONG)(due_us > 0 ? due_us : 1) * 10;
+    SetWaitableTimer(h, &t, 0, NULL, NULL, FALSE);
+}
 
 static DWORD WINAPI haxm_irqpoll_thread(LPVOID arg)
 {
@@ -259,6 +288,13 @@ static DWORD WINAPI haxm_irqpoll_thread(LPVOID arg)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     hTimer = CreateWaitableTimerExW(NULL, NULL,
                  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!hTimer)                    /* before Windows 10 1803: ~1 ms timer */
+        hTimer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    if (hTimer) {
+        g_irqpoll_timer = hTimer;
+        g_DelayIrqRearmHook = haxm_irqpoll_rearm;
+        g_TimerIrq0Gap = 1;         /* re-raise gaps can be timed now */
+    }
     for (;;) {
         LONG due = host_DelayHwInterruptNextDueUs();
         if (due < 0 || due > 20000) due = 20000;    /* nothing due: idle poll */
@@ -558,6 +594,8 @@ void haxmvm_init()
     g_haxm_faultismmio_supported = (cap.winfo & HAX_CAP_RAM_FAULTISMMIO) ? TRUE : FALSE;
 #if HAXM_VRAM_INTERP
     g_haxm_mmio_done_exit = (cap.winfo & HAX_CAP_MMIO_DONE_EXIT) ? TRUE : FALSE;
+    g_haxm_io_done_exit   = g_haxm_mmio_done_exit &&
+                            (cap.winfo & HAX_CAP_IO_DONE_EXIT) ? TRUE : FALSE;
 #if HAXM_VRAM_INTERP_STATS
     OutputDebugStringA(g_haxm_mmio_done_exit ? "VINTERP driver mmio_done_exit=1\n" : "VINTERP driver mmio_done_exit=0 (interpreter off)\n");
 #endif
@@ -892,6 +930,29 @@ static void haxm_adlib_delay_collapse(void)
  * writable data segments: DS/ES loads then read the descriptor from the
  * LDT/GDT, far transfers stop (vi_pm_entry_ok / vi_pm_seg_load).
  * ===================================================================== */
+/* haxm_sync_vram() at most once a millisecond, for exits that need it only
+ * so the screen keeps up: interrupt-window and kick exits, and reads of the
+ * input status register (3DAh/3BAh), which do not depend on video memory.
+ * In mode 13h every sync compares the whole 64K aperture (~7 us): with a
+ * 12 kHz timer that was 7 us of every 82 us tick, and a retrace poll loop
+ * paid it on each read (Blues Brothers' intro). */
+static void haxm_sync_vram_1ms(void)
+{
+    static LONGLONG s_sync_qpc, s_sync_ms;
+    LARGE_INTEGER q;
+
+    QueryPerformanceCounter(&q);
+    if (!s_sync_ms) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        s_sync_ms = f.QuadPart / 1000;
+    }
+    if (q.QuadPart - s_sync_qpc >= s_sync_ms) {
+        s_sync_qpc = q.QuadPart;
+        haxm_sync_vram();
+    }
+}
+
 #define VI_BUDGET 4096
 #define VI_DEBUG_ENABLED 0x20   /* GLOBAL_nanoDebugControl: NANO_ENABLED */
 
@@ -899,6 +960,53 @@ static void haxm_adlib_delay_collapse(void)
 extern GLOBAL BOOL haxm_vram_is_trapped(VOID);   /* sas.c */
 
 BOOL g_haxm_mmio_done_exit = FALSE;     /* driver has HAX_CAP_MMIO_DONE_EXIT */
+
+/* Port I/O continuation (driver HAX_CAP_IO_DONE_EXIT).  A timer handler that
+ * plays samples through the Sound Blaster DAC (Blues Brothers' intro, 12 kHz)
+ *     in al,dx / or al,al / js / mov al,10h / out dx,al / in al,dx / ... /
+ *     out dx,al / mov al,20h / out 20h,al / popa / iret
+ * costs five I/O exits per tick, more than a tick lasts on HAXM.  After an
+ * I/O exit the fast path can ask for HAX_EXIT_MMIO_DONE, and the following
+ * instructions run in vram_interp_run() up to the IRET.  That only pays off
+ * when the run reaches more port I/O, so each port keeps a credit: a run
+ * without port I/O lowers it, one with port I/O raises it, and a port at 0
+ * is retried after IOC_COOL further exits. */
+BOOL g_haxm_io_done_exit = FALSE;       /* driver has HAX_CAP_IO_DONE_EXIT */
+static BOOL   vi_io_mode;               /* this run continues after a port I/O exit */
+static ULONG  vi_io_ops;                /* IN/OUT done by the current run */
+static BOOL   vi_iret_done;             /* the run ended with a real mode IRET */
+static USHORT g_io_done_port = 0xFFFF;  /* port whose exit armed the MMIO_DONE */
+#define IOC_START 4
+#define IOC_MAX   8
+#define IOC_COOL  4096
+static BYTE   s_io_credit[0x400];       /* credit + 1; 0 = port not seen yet */
+static USHORT s_io_cool[0x400];
+
+static BOOL io_done_want(USHORT port)
+{
+    BYTE *c = &s_io_credit[port & 0x3FF];
+
+    if (*c == 0)
+        *c = 1 + IOC_START;
+    if (*c > 1)
+        return TRUE;
+    if (++s_io_cool[port & 0x3FF] >= IOC_COOL) {
+        s_io_cool[port & 0x3FF] = 0;
+        *c = 2;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void io_done_result(USHORT port, ULONG ops)
+{
+    BYTE *c = &s_io_credit[port & 0x3FF];
+
+    if (ops)
+        *c = (BYTE)((*c + 2 > 1 + IOC_MAX) ? 1 + IOC_MAX : *c + 2);
+    else if (*c > 1)
+        (*c)--;
+}
 
 enum { ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR,
        ALU_CMP, ALU_TEST };
@@ -1123,6 +1231,11 @@ static int vi_mem_kind(DWORD lin, int sz)
         }
         return 0;
     }
+    /* After a port I/O exit the aperture may be flat: the guest's view is the
+     * flat copy then, which only haxm_sync_vram() reconciles -- leave VRAM
+     * accesses to the guest. */
+    if (vi_io_mode && !haxm_vram_is_trapped())
+        return 0;
     if (lin >= 0xA0000u && end <= 0xBFFFFu &&
         ((lin >= (DWORD)gvi_pc_low_regen && end <= (DWORD)gvi_pc_high_regen) ||
          haxm_vram_is_trapped()))
@@ -1152,7 +1265,9 @@ static DWORD vi_port_in(USHORT port, int sz)
 {
     half_word b = 0;
     word      w = 0;
-    if (port >= 0x3B0 && port <= 0x3DF)      /* port_is_video() */
+    if (port == 0x3DA || port == 0x3BA)      /* see haxm_sync_vram_1ms */
+        haxm_sync_vram_1ms();
+    else if (port >= 0x3B0 && port <= 0x3DF) /* port_is_video() */
         haxm_sync_vram();
     if (sz == 1) { inb(port, &b); return b; }
     inw(port, &w);
@@ -1362,6 +1477,7 @@ static ULONG vram_interp_run(void)
         if (vi_pm) {
             switch (op) {
             case 0x9A: case 0xEA: case 0xCA: case 0xCB:
+            case 0x9C: case 0x9D: case 0xCF:    /* PUSHF/POPF/IRET: IOPL, frames */
                 goto stop_op;
             case 0xE4: case 0xE5: case 0xE6: case 0xE7:
             case 0xEC: case 0xED: case 0xEE: case 0xEF:
@@ -1611,12 +1727,14 @@ static ULONG vram_interp_run(void)
                 sz = (op & 1) ? 2 : 1;
                 a = vi_port_in(port, sz);
                 if (sz == 1) *vi_r8p(0) = (BYTE)a; else VI_R16(0) = (USHORT)a;
+                vi_io_ops++;
                 break;
             }
             case 0xE6: case 0xE7: case 0xEE: case 0xEF: {
                 USHORT port = (op <= 0xE7) ? FETCH8() : VI_R16(2);
                 sz = (op & 1) ? 2 : 1;
                 vi_port_out(port, sz, (sz == 1) ? *vi_r8p(0) : VI_R16(0));
+                vi_io_ops++;
                 if (port >= 0x3C0 && port <= 0x3CF) {
                     haxm_vram_reeval_trap();
                     if (!haxm_vram_is_trapped()) {
@@ -1842,6 +1960,30 @@ static ULONG vram_interp_run(void)
                 break;
             }
 
+            /* ---- PUSHF / POPF / IRET (real mode only, see above) ---- */
+            case 0x9C:
+                STK_CHECK_PUSH(); PUSH16(ef);
+                break;
+            case 0x9D: {
+                USHORT f_;
+                STK_CHECK_POP(0); f_ = POP16();
+                ef = (ef & 0xFFFF0000u) | (f_ & 0x7FD5u) | 2u;
+                if (ef & 0x100u) { n++; goto out; }     /* TF: single-step natively */
+                break;
+            }
+            case 0xCF: {
+                /* ends the run: haxm_rm_irq_chain may deliver the next
+                 * interrupt by hand right here */
+                USHORT nip, ncs, f_;
+                STK_CHECK_POP(2);
+                nip = POP16(); ncs = POP16(); f_ = POP16();
+                cs_sel = ncs; cs = (DWORD)ncs << 4; ip = nip; seg_dirty |= 4;
+                ef = (ef & 0xFFFF0000u) | (f_ & 0x7FD5u) | 2u;
+                vi_iret_done = TRUE;
+                n++;
+                goto out;
+            }
+
             case 0xF5: ef ^= 1u; break;
             case 0xF8: ef &= ~1u; break;
             case 0xF9: ef |= 1u; break;
@@ -1908,6 +2050,41 @@ out:
     vi_stats_report();
 #endif
     return n;
+}
+
+/* Fast real mode timer (g_TimerKeepBacklog: PIT > 2 kHz, IO-done driver):
+ * run the interrupted handler in the interpreter, and when it IRETs with the
+ * next interrupt already pending -- the kept tick backlog -- deliver that one
+ * by hand (int.c RmDispatchHwIntByHand) and run its handler too, instead of
+ * a VM entry, an interrupt-window exit, an injection and an I/O exit per
+ * tick.  At 12 kHz that round trip cost more than the guest's own work and
+ * left the main program a few percent of the CPU (Blues Brothers' intro: the
+ * music played, the picture crawled).  Bounded, so the screen sync, the
+ * delayed-IRQ poll and the heartbeat still get their turn.  Returns TRUE
+ * when state was changed (dirty: changed before the call). */
+#define VI_CHAIN_MAX 32
+extern BOOL RmDispatchHwIntByHand(VOID);   /* int.c */
+
+static BOOL haxm_rm_irq_chain(BOOL dirty)
+{
+    int k;
+
+    for (k = 0; ; k++) {
+        vi_iret_done = FALSE;
+        if (vram_interp_run())
+            dirty = TRUE;
+        if (!vi_iret_done || k >= VI_CHAIN_MAX || !g_TimerKeepBacklog ||
+            (state._cr0 & 1u) || !(state._eflags & 0x200u) ||
+            !(*pNtVDMState & VDM_INT_HARDWARE))
+            break;
+        /* the IRET ended any STI / MOV SS shadow the last GET_REGS saw */
+        state._interruptibility_state.sti_blocking = 0;
+        state._interruptibility_state.movss_blocking = 0;
+        if (!RmDispatchHwIntByHand())
+            break;
+        dirty = TRUE;
+    }
+    return dirty;
 }
 #endif /* HAXM_VRAM_INTERP */
 
@@ -2058,8 +2235,10 @@ Return Value:
             if (g_haxm_mmio_done_exit && haxm_vram_is_trapped() &&
                 (!(state._cr0 & 1u) ||
                  (!(state._eflags & 0x20000u) && !state._cs.operand_size &&
-                  !(state._cr0 & 0x80000000u))))
+                  !(state._cr0 & 0x80000000u)))) {
                 tunnel->mmio_done_exit = 1;
+                g_io_done_port = 0xFFFF;
+            }
 #endif
             if ((++g_fastmmio_burst & 0xFF) == 0)
                 haxm_sync_vram();
@@ -2070,10 +2249,18 @@ Return Value:
          * continue it here while it keeps to simple real-mode code. */
         if (tunnel->_exit_status == HAX_EXIT_MMIO_DONE)
         {
+            USHORT iop = g_io_done_port;    /* 0xFFFF: armed by a FAST_MMIO */
+
+            g_io_done_port = 0xFFFF;
+            vi_io_mode = iop != 0xFFFF;
+            vi_io_ops = 0;
             if (DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL) &&
-                vram_interp_run() &&
+                (vi_io_mode ? haxm_rm_irq_chain(FALSE) : vram_interp_run()) &&
                 !HAXM_SET_REGS())
                 haxmvm_panic("HAXM cannot set CPU state (VRAM interpreter)");
+            if (vi_io_mode)
+                io_done_result(iop, vi_io_ops);
+            vi_io_mode = FALSE;
             continue;
         }
 #endif
@@ -2139,7 +2326,10 @@ Return Value:
          * kick force a TIMER exit down the slow path where CS is fresh. */
         if (tunnel->_exit_status == HAX_EXIT_IO)
         {
-            if (port_is_video(tunnel->io._port))
+            if ((tunnel->io._port == 0x3DA || tunnel->io._port == 0x3BA) &&
+                tunnel->io._direction == HAX_EXIT_IO_IN)
+                haxm_sync_vram_1ms();       /* status read: see haxm_sync_vram_1ms */
+            else if (port_is_video(tunnel->io._port))
                 haxm_sync_vram();
             VdmTib.EventInfo.IoInfo.PortNumber = tunnel->io._port;
             VdmTib.EventInfo.IoInfo.Size       = tunnel->io._size;
@@ -2156,6 +2346,19 @@ Return Value:
                  SbIsFmStatusPort((WORD)tunnel->io._port)))
                 haxm_adlib_delay_collapse();
 #endif
+#if HAXM_VRAM_INTERP
+            /* continue the guest code after this instruction in user mode
+             * (see io_done_want); the mode test uses the last fetched state,
+             * vram_interp_run re-checks it */
+            if (g_haxm_io_done_exit && !(tunnel->io._flags & 1) &&
+                (!(state._cr0 & 1u) ||
+                 (!(state._eflags & 0x20000u) && !state._cs.operand_size &&
+                  !(state._cr0 & 0x80000000u))) &&
+                io_done_want(tunnel->io._port)) {
+                tunnel->mmio_done_exit = 1;
+                g_io_done_port = tunnel->io._port;
+            }
+#endif
             continue;
         }
 #endif
@@ -2171,6 +2374,12 @@ Return Value:
                 g_Timer0Precise;   /* timer.c: IRQ0 timed from the PIT reload */
         }
 #endif
+        {
+            unsigned long p0 = GetTimer0InitialCount();
+            g_TimerKeepBacklog = g_haxm_io_done_exit &&
+                                 !haxm_guest_in_pm() && p0 != 0 &&
+                                 p0 < HAXM_RM_FASTPIT_COUNT;
+        }
 
 #if DBG
         {
@@ -2193,7 +2402,12 @@ Return Value:
          * takes the trapped SP_BLIT path.  */
         { extern void video_strategy_autodetect(void); video_strategy_autodetect(); }
 #if VIDEO_STRATEGY != 3
-        haxm_sync_vram();
+        /* interrupt-window and kick exits: see haxm_sync_vram_1ms */
+        if (tunnel->_exit_status == HAX_EXIT_INTERRUPT ||
+            tunnel->_exit_status == HAX_EXIT_TIMER)
+            haxm_sync_vram_1ms();
+        else
+            haxm_sync_vram();
 #endif
 
         /* 8259 lost-EOI recovery, every slow-path iteration -- far more often
@@ -2225,6 +2439,21 @@ Return Value:
             // printf("hypervisor exit interrupt\n");
             if (*pNtVDMState & VDM_INTERRUPT_PENDING) {
                 extern BOOL g_RmHwIntDispatched;   /* int.c: real mode IRQ dispatched by hand */
+#if HAXM_VRAM_INTERP
+                /* fast real mode timer: see haxm_rm_irq_chain */
+                if (g_TimerKeepBacklog && !(state._cr0 & 1u) &&
+                    !state._interruptibility_state.sti_blocking &&
+                    !state._interruptibility_state.movss_blocking &&
+                    RmDispatchHwIntByHand()) {
+                    vi_io_mode = TRUE;
+                    vi_io_ops = 0;
+                    haxm_rm_irq_chain(TRUE);
+                    vi_io_mode = FALSE;
+                    if (!HAXM_SET_REGS())
+                        haxmvm_panic("HAXM cannot set CPU state (IRQ chain)");
+                    break;
+                }
+#endif
                 DispatchInterrupts();
                 if (g_RmHwIntDispatched) {
                     g_RmHwIntDispatched = FALSE;

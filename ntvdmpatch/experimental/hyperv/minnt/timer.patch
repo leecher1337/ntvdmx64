@@ -19,7 +19,7 @@
 > #define TIMER_POLL_DELAY() \
 >     (EoiPending + EoiIntsPending > TimerBatch ? timer_delay_size / 2 : timer_delay_size)
 > #endif
-111a130,137
+111a130,149
 > #ifdef HAXM
 > /* Set by the WHP monitor while a real-mode guest runs the PIT faster than
 >  * 2 kHz (sample playback from IRQ0, e.g. RealSound).  TimerEoiHook then keeps
@@ -27,8 +27,20 @@
 >  * deliver than the gap to the next heartbeat, so dropping lost every other
 >  * batch and the speech played at half speed. */
 > volatile ULONG g_TimerKeepBacklog = 0;
+> /* Set by the HAXM monitor: ticks queued in the ICA (a heartbeat delivers
+>  * several when the loop fell behind) are re-raised at the guest's EOI with
+>  * an untimed delay, i.e. before the interrupted program runs again.  Keen 4
+>  * ("Initializing...") calibrates with a 1 kHz IRQ0 whose handler increments
+>  * TimerDone and waits for TimerDone to be exactly 0: two ticks back to back
+>  * step over it and the loop never ends.  So hold each re-raise back by a
+>  * quarter period (50-250 us, nt_eoi.c g_DelayIrq0HoldQpc); the backlog still
+>  * drains at four times the PIT rate.  Not for the timed (poll) mode, which
+>  * spaces ticks itself, nor for fast sample playback (g_TimerKeepBacklog). */
+> volatile ULONG g_TimerIrq0Gap = 0;
+> extern volatile LONGLONG g_DelayIrq0HoldQpc;   /* nt_eoi.c */
+> 
 > #endif
-428a455,516
+428a467,528
 > #if defined(NTVDM) && defined(HAXM)
 > extern void GetPerfCounterUsecs(struct host_timeval *time, PLARGE_INTEGER pliTime);
 > 
@@ -91,7 +103,7 @@
 > }
 > #endif /* NTVDM && HAXM */
 > 
-1031a1120,1190
+1031a1132,1202
 > #ifdef HAXM
 > /* Precise IRQ0 after a reload.  On a real 8254 loading a count restarts the
 >  * period: the next IRQ0 comes one period after the load.  NTVDM has no such
@@ -163,11 +175,11 @@
 > #endif
 > 
 > 
-1036a1196,1198
+1036a1208,1210
 > #ifdef HAXM
 >         unsigned long oldModulo = pcu->initialCount;
 > #endif
-1066a1229,1250
+1066a1241,1262
 > #ifdef HAXM
 >             /* ... but not when the same count is merely re-armed.  The
 >              * heartbeat queues a burst of IRQ0s (18.2 Hz on HAXM/WHP), and
@@ -190,18 +202,39 @@
 >                 ica_hw_interrupt_cancel(ICA_MASTER,CPU_TIMER_INT);
 >             host_ica_unlock();
 > #else
-1067a1252
+1067a1264
 > #endif
-1110a1296,1299
+1110a1308,1311
 > #ifdef HAXM
 >         if (pcu == &timers[0])
 >             countread = timer0_bda_synced_count(countread);
 > #endif
-2042a2232,2234
+2042a2244,2246
 > #ifdef HAXM
 >     TimerBatch = n > 0 ? (ULONG)n : 1;
 > #endif
-2165a2358,2375
+2144a2349,2368
+> #ifdef HAXM
+> static void TimerHoldIrq0Gap(void)
+> {
+>     static LONGLONG qpf;
+>     LARGE_INTEGER q;
+>     ULONG cnt = timers[0].initialCount ? timers[0].initialCount : 0x10000;
+>     ULONG us = (ULONG)((ULONGLONG)cnt * 1000000 / 1193182 / 4);
+> 
+>     if (us < 50) us = 50;
+>     if (us > 250) us = 250;
+>     if (!qpf) {
+>         LARGE_INTEGER f;
+>         QueryPerformanceFrequency(&f);
+>         qpf = f.QuadPart;
+>         }
+>     QueryPerformanceCounter(&q);
+>     g_DelayIrq0HoldQpc = q.QuadPart + (LONGLONG)us * qpf / 1000000;
+> }
+> #endif
+> 
+2165a2390,2407
 > #ifdef HAXM
 >     if (g_Timer0Precise) {
 >         /* Precise IRQ0: no heartbeat backlog; with no tick queued the
@@ -220,7 +253,7 @@
 >         return;
 >         }
 > #endif
-2175a2386,2394
+2175a2418,2433
 > #ifdef HAXM
 >         /* Timed delays: catch up when behind (see TimerBatch). */
 >         if (g_DelayIrqPollMode)
@@ -228,9 +261,18 @@
 >                                   0,
 >                                   TIMER_POLL_DELAY()
 >                                   );
->         else
+>         else {
+>             if (g_TimerIrq0Gap && !g_TimerKeepBacklog)
+>                 TimerHoldIrq0Gap();         /* see g_TimerIrq0Gap */
+>             host_DelayHwInterrupt(CPU_TIMER_INT,
+>                                   0,
+>                                   timer_delay_size
+>                                   );
+>             }
+> #else
+2179a2438
 > #endif
-2186a2406,2460
+2186a2446,2500
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -286,14 +328,14 @@
 >                 }
 >             }
 > #else
-2193a2468
+2193a2508
 > #endif
-2287a2563,2566
+2287a2603,2606
 > #ifdef HAXM
 >     if (t0PreciseActive())
 >         return;                         /* precise IRQ0: ticks come from the EOI */
 > #endif
-2306a2586,2595
+2306a2626,2635
 > #ifdef HAXM
 >                             /* Timed delays (WHP): spread this heartbeat's n
 >                              * ticks over 9/10 of the interval, i.e. close to
@@ -362,7 +404,7 @@
 >             TimerEventUSec.QuadPart += SYSTEM_TICK_INTV;
 --- NT4\private\mvdm\softpc.new\host\src\nt_eoi.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_eoi.c
-77a78,99
+77a78,106
 > 
 > /* Wall-clock delayed interrupts for the WHP backend.
 >  *
@@ -382,16 +424,39 @@
 >  * after every VM exit and from its timer thread, which sleeps until the next
 >  * deadline (host_DelayHwInterruptNextDueUs). */
 > volatile ULONG g_DelayIrqPollMode = 0;
+> /* One-shot wall-clock deadline (QPC) for the next delayed IRQ0 re-raise, set
+>  * by timer.c TimerEoiHook (g_TimerIrq0Gap) so queued timer ticks are not
+>  * delivered back to back; used even when delays are otherwise untimed.
+>  * 0 = none.  The monitor's poll thread releases it (host_DelayHwInterruptPoll)
+>  * and is re-armed through g_DelayIrqRearmHook, as it may be idling. */
+> volatile LONGLONG g_DelayIrq0HoldQpc = 0;
+> void (*g_DelayIrqRearmHook)(LONG DueUs) = NULL;
 > static volatile ULONG s_DelayIrqDueMask = 0;
 > static LONGLONG s_DelayIrqDue[16];
 > static LONGLONG s_DelayIrqQpf = 0;
-296a319,322
+296a326,329
 >             if (s_DelayIrqDueMask & IrqLine) {
 >                 s_DelayIrqDueMask &= ~IrqLine;
 >                 DelayIrqLine &= ~IrqLine;
 >                 }
-306a333,346
->         if (g_DelayIrqPollMode) {
+306a340,369
+>         if (IrqLineNum == 0 && g_DelayIrq0HoldQpc) {
+>             LARGE_INTEGER now;
+>             if (!s_DelayIrqQpf) {
+>                 LARGE_INTEGER f;
+>                 QueryPerformanceFrequency(&f);
+>                 s_DelayIrqQpf = f.QuadPart;
+>                 }
+>             QueryPerformanceCounter(&now);
+>             DelayHandle[IrqLineNum] = 0;
+>             s_DelayIrqDue[IrqLineNum] = g_DelayIrq0HoldQpc;
+>             s_DelayIrqDueMask |= IrqLine;
+>             if (g_DelayIrqRearmHook)
+>                 g_DelayIrqRearmHook(g_DelayIrq0HoldQpc > now.QuadPart ?
+>                     (LONG)((g_DelayIrq0HoldQpc - now.QuadPart) * 1000000 / s_DelayIrqQpf) : 0);
+>             g_DelayIrq0HoldQpc = 0;
+>             }
+>         else if (g_DelayIrqPollMode) {
 >             LARGE_INTEGER now;
 >             if (!s_DelayIrqQpf) {
 >                 LARGE_INTEGER f;
@@ -405,7 +470,7 @@
 >             s_DelayIrqDueMask |= IrqLine;
 >             }
 >         else
-356a397,446
+356a420,469
 > }
 > 
 > /* Microseconds until the earliest delayed line is due (0 if already due),

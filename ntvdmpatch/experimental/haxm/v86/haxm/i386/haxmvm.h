@@ -544,6 +544,9 @@ struct hax_capabilityinfo
 #define HAX_CAP_RAM_FAULTISMMIO    (1 << 10)
 /* winfo bit (1<<11): hax_tunnel.mmio_done_exit / HAX_EXIT_MMIO_DONE supported */
 #define HAX_CAP_MMIO_DONE_EXIT     (1 << 11)
+/* winfo bit (1<<12): mmio_done_exit is also honoured after a non-string
+ * HAX_EXIT_IO (the run completes the port instruction, returns MMIO_DONE) */
+#define HAX_CAP_IO_DONE_EXIT       (1 << 12)
     uint16_t wstatus;
     /*
      * valid when HAXM is not working

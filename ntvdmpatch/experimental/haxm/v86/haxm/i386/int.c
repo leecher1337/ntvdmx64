@@ -247,6 +247,57 @@ EarlyExit:
 /* nt_sbstream.c: SB IRQ latency statistics (NTVDM_SB_STATS), cheap no-op otherwise */
 VOID SbStreamNoteInject(ULONG vector);
 
+/*
+ * Real mode: deliver the pending hardware interrupt by hand -- push the
+ * interrupt frame, clear IF/TF, vector through the IVT -- instead of handing
+ * it to the hypervisor, so monitor.c can run the handler in its interpreter
+ * without a VM entry (haxm_rm_irq_chain).  The caller checked the interrupt
+ * shadow.  A pending heartbeat (VDM_INT_TIMER) is left to
+ * DispatchInterrupts.  Returns FALSE when nothing was delivered.
+ */
+BOOL
+RmDispatchHwIntByHand(
+    VOID
+    )
+{
+    BOOL Delivered = FALSE;
+
+    if ((getMSW() & MSW_PE) || !getIF())
+        return FALSE;
+
+    host_ica_lock();
+    if (UndelayIrqLine) {
+        ica_RestartInterrupts(UndelayIrqLine);
+        }
+    if ((*pNtVDMState & (VDM_INT_TIMER | VDM_INT_HARDWARE)) == VDM_INT_HARDWARE) {
+        ULONG IretHookAddress = 0L;
+        int InterruptNumber = ica_intack(&IretHookAddress);
+
+        if (InterruptNumber != -1) {
+            g_HltIrqAcked = TRUE;
+            if (!RmHwIntRedirect(InterruptNumber)) {
+                PUCHAR Stack = (PUCHAR)Start_of_M_area + ((ULONG)getSS() << 4);
+                PUSHORT Ivt = (PUSHORT)((PUCHAR)Start_of_M_area + (InterruptNumber & 0xFF) * 4);
+                USHORT Sp = getSP();
+                ULONG Flags = getEFLAGS();
+
+                Sp -= 2; *(PUSHORT)(Stack + Sp) = (USHORT)Flags;
+                Sp -= 2; *(PUSHORT)(Stack + Sp) = getCS();
+                Sp -= 2; *(PUSHORT)(Stack + Sp) = getIP();
+                setSP(Sp);
+                setEFLAGS(Flags & ~(0x200 | 0x100));    /* IF, TF */
+                setCS(Ivt[1]);
+                setIP(Ivt[0]);
+            }
+            SbStreamNoteInject((ULONG)InterruptNumber);
+            Delivered = TRUE;
+        }
+        *pNtVDMState &= ~VDM_INT_HARDWARE;
+    }
+    host_ica_unlock();
+    return Delivered;
+}
+
 VOID
 DispatchInterrupts(
     )
