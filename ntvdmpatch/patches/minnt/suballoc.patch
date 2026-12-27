@@ -1,0 +1,83 @@
+--- NT4\private\mvdm\suballoc\suballoc.c
++++ nt\private\mvdm\suballoc\suballoc.c
+836,841c836,876
+<     for (
+<         CurrentBlock = FirstBlock; 
+<         CurrentBlock < LastBlock; 
+<         CurrentBlock++
+<     ) {
+<         
+---
+>     //
+>     // Commit (or decommit) each run of consecutive uncommitted blocks with a
+>     // single call instead of one call per COMMIT_GRANULARITY block.  A large
+>     // XMS allocation (a game taking all 15 MB at startup) otherwise became
+>     // ~3800 VdmCommitVirtualMemory calls, each with its own VirtualAlloc,
+>     // sas_connect_memory and, on the hypervisor backends, a SET_RAM call
+>     // into the driver plus one more entry in the SAS memory-type list.
+>     // IsBlockCommitted() only reads the Allocated bits, which the commit
+>     // routines don't change, so the runs are the same as block by block.
+>     //
+>     CurrentBlock = FirstBlock;
+>     while (CurrentBlock < LastBlock) {
+> 
+>         ULONG RunEnd;
+> 
+>         if (IsBlockCommitted(SubAlloc, CurrentBlock)) {
+>             CurrentBlock++;
+>             continue;
+>         }
+> 
+>         RunEnd = CurrentBlock + 1;
+>         while ((RunEnd < LastBlock) && !IsBlockCommitted(SubAlloc, RunEnd)) {
+>             RunEnd++;
+>         }
+> 
+>         if (Action == SACommit) {
+> 
+>             Status = (SubAlloc->CommitRoutine)(
+>                 CurrentBlock * COMMIT_GRANULARITY + SubAlloc->BaseAddress,
+>                 (RunEnd - CurrentBlock) * COMMIT_GRANULARITY
+>                 );
+> 
+>         } else if (Action == SADecommit) {
+> 
+>             Status = (SubAlloc->DecommitRoutine)(
+>                 CurrentBlock * COMMIT_GRANULARITY + SubAlloc->BaseAddress,
+>                 (RunEnd - CurrentBlock) * COMMIT_GRANULARITY
+>                 );
+> 
+>         }
+>         if (Status != STATUS_SUCCESS) {
+843,844c878
+<         // If the block is not committed, either commit it or decommit it, 
+<         // depending on the value of Action.
+---
+>         // Bugbug -- decommit any blocks committed here
+846,867c880
+<         if (!IsBlockCommitted(SubAlloc, CurrentBlock)) {
+<             if (Action == SACommit) {
+<             
+<                 Status = (SubAlloc->CommitRoutine)(
+<                     CurrentBlock * COMMIT_GRANULARITY + SubAlloc->BaseAddress,
+<                     COMMIT_GRANULARITY
+<                     );
+<                 
+<             } else if (Action == SADecommit) {
+< 
+<                 Status = (SubAlloc->DecommitRoutine)(
+<                     CurrentBlock * COMMIT_GRANULARITY + SubAlloc->BaseAddress,
+<                     COMMIT_GRANULARITY
+<                     );
+< 
+<             }
+<             if (Status != STATUS_SUCCESS) {
+<             //
+<             // Bugbug -- decommit any blocks committed here
+<             //
+<                 return FALSE;
+<             }
+---
+>             return FALSE;
+868a882
+>         CurrentBlock = RunEnd;

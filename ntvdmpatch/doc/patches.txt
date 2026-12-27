@@ -176,6 +176,12 @@ sas4gen.patch       - Fix sas4gen CCPU header file
 sas.patch           - Optimize SAS-interface for faster memory access, 
                       significantly speeding up i.e. text output on EGA emulation
 spurint.patch       - Fix crash on spurious Interrupts
+suballoc.patch      - The XMS suballocator committed a large allocation one
+                      4 KB block at a time; a game taking all 15 MB of XMS at
+                      startup caused ~3800 commits, each with a VirtualAlloc,
+                      sas_connect_memory and, on HAXM/WHP, a SET_RAM into the
+                      driver (a noticeable pause, e.g. Blues Brothers). Runs
+                      of uncommitted blocks are now (de)committed in one call.
 timers.patch        - Fix crash on startup caued by uninitialized timer 
                       defaults.
 timerstdy.patch     - Helps that the timer tick rate is steady and not 
