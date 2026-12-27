@@ -143,6 +143,16 @@ static int port_is_video(unsigned port)
 }
 #endif
 
+/* Video ports whose access needs haxm_sync_vram() first: all but the DAC
+ * (3C6h-3C9h).  The palette does not change how video memory is written or
+ * read -- the screen is painted with whatever palette is current -- and a
+ * palette upload is 768 accesses (Tubular Worlds fades: one per frame, each
+ * paying the ~7 us mode 13h aperture compare). */
+static int port_needs_vram_sync(unsigned port)
+{
+    return port >= 0x3B0 && port <= 0x3DF && (port < 0x3C6 || port > 0x3C9);
+}
+
 extern int ErrorDialogBox(char *message, char *Edit, DWORD dwOptions);
 extern GLOBAL VOID haxm_sync_vram(VOID);
 extern GLOBAL VOID haxm_vram_reeval_trap(VOID);  /* sas.c: re-evaluate the A0000 trap now */
@@ -1267,7 +1277,7 @@ static DWORD vi_port_in(USHORT port, int sz)
     word      w = 0;
     if (port == 0x3DA || port == 0x3BA)      /* see haxm_sync_vram_1ms */
         haxm_sync_vram_1ms();
-    else if (port >= 0x3B0 && port <= 0x3DF) /* port_is_video() */
+    else if (port_needs_vram_sync(port))
         haxm_sync_vram();
     if (sz == 1) { inb(port, &b); return b; }
     inw(port, &w);
@@ -1275,7 +1285,7 @@ static DWORD vi_port_in(USHORT port, int sz)
 }
 static void vi_port_out(USHORT port, int sz, DWORD v)
 {
-    if (port >= 0x3B0 && port <= 0x3DF)      /* port_is_video() */
+    if (port_needs_vram_sync(port))
         haxm_sync_vram();
     if (sz == 1) outb(port, (half_word)v);
     else         outw(port, (word)v);
@@ -1481,6 +1491,7 @@ static ULONG vram_interp_run(void)
                 goto stop_op;
             case 0xE4: case 0xE5: case 0xE6: case 0xE7:
             case 0xEC: case 0xED: case 0xEE: case 0xEF:
+            case 0x6E: case 0x6F:
             case 0xFA: case 0xFB:
                 if (!vi_io_ok) goto stop_op;
                 break;
@@ -1678,6 +1689,43 @@ static ULONG vram_interp_run(void)
             stop_str:
                 /* first element not executable: if nothing done yet treat
                  * as a normal stop, else resume the REP at this element */
+                ip = ip0;
+                goto stop_mem_noip;
+            }
+
+            /* ---- OUTSB / OUTSW, also REP (palette uploads) ---- */
+            case 0x6E: case 0x6F: {
+                int    step;
+                USHORT cnt, port = VI_R16(2);
+                DWORD  sbase = (seg != 0xFFFFFFFF) ? seg : ds;
+                sz   = (op & 1) ? 2 : 1;
+                step = (ef & 0x400u) ? -sz : sz;
+                cnt  = rep ? VI_R16(1) : 1;
+                while (cnt) {
+                    USHORT si = VI_R16(6);
+                    int ks;
+                    if (si > 0xFFFF - (sz - 1) || !(ks = vi_mem_kind(sbase + si, sz)))
+                        goto stop_outs;
+                    vi_port_out(port, sz, vi_rd(sbase + si, sz, ks));
+                    vi_io_ops++;
+                    VI_R16(6) = (USHORT)(si + step);
+                    cnt--;
+                    if (rep) VI_R16(1) = cnt;
+                    n++;
+                    if (port >= 0x3C0 && port <= 0x3CF && !(port >= 0x3C6 && port <= 0x3C9)) {
+                        haxm_vram_reeval_trap();    /* as for OUT */
+                        if (!haxm_vram_is_trapped()) {
+                            if (rep && cnt) ip = ip0;
+                            goto out;
+                        }
+                    }
+                    if (rep && cnt && (n >= VI_BUDGET || (*pNtVDMState & VDM_INTERRUPT_PENDING))) {
+                        ip = ip0;               /* resume the REP natively */
+                        goto out;
+                    }
+                }
+                break;
+            stop_outs:
                 ip = ip0;
                 goto stop_mem_noip;
             }
@@ -2329,7 +2377,7 @@ Return Value:
             if ((tunnel->io._port == 0x3DA || tunnel->io._port == 0x3BA) &&
                 tunnel->io._direction == HAX_EXIT_IO_IN)
                 haxm_sync_vram_1ms();       /* status read: see haxm_sync_vram_1ms */
-            else if (port_is_video(tunnel->io._port))
+            else if (port_needs_vram_sync(tunnel->io._port))
                 haxm_sync_vram();
             VdmTib.EventInfo.IoInfo.PortNumber = tunnel->io._port;
             VdmTib.EventInfo.IoInfo.Size       = tunnel->io._size;
@@ -2357,6 +2405,30 @@ Return Value:
                 io_done_want(tunnel->io._port)) {
                 tunnel->mmio_done_exit = 1;
                 g_io_done_port = tunnel->io._port;
+            }
+            /* String OUT: the driver completed the instruction at the exit
+             * (RIP/RSI/RCX advanced, the next run has nothing left to do for
+             * it -- HAXM handle_string_io/handle_io_post, KVM's emulator
+             * likewise), so continue the guest code right here, with any
+             * driver.  Tubular Worlds' palette upload is 768 single OUTSB
+             * (outsb/outsb/outsb/dec cl/jnz), one exit each, every frame of
+             * a fade.  Same credit as io_done_want. */
+            if ((tunnel->io._flags & 1) &&
+                tunnel->io._direction == HAX_EXIT_IO_OUT &&
+                io_done_want(tunnel->io._port) &&
+                DeviceIoControl(hVCPU, HAX_VCPU_GET_REGS, NULL, 0, &state, sizeof(state), &bytes, NULL)) {
+                USHORT iop = tunnel->io._port;
+
+                vi_io_mode = TRUE;
+                vi_io_ops = 0;
+                if ((!(state._cr0 & 1u) ||
+                     (!(state._eflags & 0x20000u) && !state._cs.operand_size &&
+                      !(state._cr0 & 0x80000000u))) &&
+                    vram_interp_run() &&
+                    !HAXM_SET_REGS())
+                    haxmvm_panic("HAXM cannot set CPU state (string OUT)");
+                io_done_result(iop, vi_io_ops);
+                vi_io_mode = FALSE;
             }
 #endif
             continue;
