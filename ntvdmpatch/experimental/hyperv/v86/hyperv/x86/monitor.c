@@ -100,6 +100,7 @@ ULONG getPE(VOID);                                 /* defined below; forward-dec
 ULONG getVM(VOID);                                 /* so early callers don't assume int */
 extern VOID host_pit_loop_tick(VOID);              /* nt_timer.c: loop-paced PIT time_tick (raises IRQ0) */
 extern unsigned long GetTimer0InitialCount(void);  /* timer.c: current timer-0 reload */
+extern volatile ULONG g_Timer0Precise;             /* timer.c: precise IRQ0 mode */
 
 /* I/O exit fast-path master switch (the ~2-3x win that skips register
  * marshalling for simple IN/OUT).  Set 0 to force every I/O through the full
@@ -4888,7 +4889,8 @@ cpu_simulate(
                 g_DelayIrqPollMode =
                     (s_seen_pm && now_tick - s_last_pm_tick < 250 &&
                      pit0 >= WHP_DELAYED_IRQ_MIN_COUNT) ||
-                    (pit0 >= WHP_RM_PACED_MIN_COUNT && pit0 < 65536 && pit0 != 0);
+                    (pit0 >= WHP_RM_PACED_MIN_COUNT && pit0 < 65536 && pit0 != 0) ||
+                    g_Timer0Precise;   /* timer.c: IRQ0 timed from the PIT reload */
             }
         }
 #endif

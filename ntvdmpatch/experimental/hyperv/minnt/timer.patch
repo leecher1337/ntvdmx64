@@ -91,29 +91,136 @@
 > }
 > #endif /* NTVDM && HAXM */
 > 
-1036a1125,1127
+1031a1120,1190
+> #ifdef HAXM
+> /* Precise IRQ0 after a reload.  On a real 8254 loading a count restarts the
+>  * period: the next IRQ0 comes one period after the load.  NTVDM has no such
+>  * phase -- every heartbeat raises the ticks its interval is worth at the
+>  * current count -- so a guest that steers IRQ0 by reloading the counter from
+>  * its own IRQ0 handler gets the wrong rate.  Epic Pinball loads FFFFh, waits
+>  * for the retrace and loads 4BF0h on every tick (one IRQ0 per frame, just
+>  * before the next retrace); the cancel in loadCounter cut it to one IRQ0 per
+>  * heartbeat (18 Hz, music mixer starved, sound buffer wrapped), keeping the
+>  * heartbeat ticks made it ~160 Hz (ball physics 2.7x too fast).
+>  *
+>  * A reload to a different count while IRQ0 is in service switches to precise
+>  * mode: each reload drops the queued ticks and raises one IRQ0 held back
+>  * (host_DelayHwInterrupt, timed poll mode) until one period after the load;
+>  * an EOI with no tick queued raises the next one a period after the last.
+>  * The heartbeat raises no ticks meanwhile.  T0_PRECISE_HOLD_MS after the
+>  * last such reload the heartbeat takes over again.  A same-count re-arm
+>  * (Lemmings) does not switch. */
+> #define T0_PRECISE_HOLD_MS 250
+> volatile ULONG g_Timer0Precise = 0;      /* read by the HAXM/WHP monitors */
+> static LONGLONG s_t0Due = 0;             /* QPC: due time of the last precise tick */
+> static LONGLONG s_t0LastReload = 0;      /* QPC: last in-ISR reload to a new count */
+> static LONGLONG s_t0Qpf = 0;
+> 
+> static LONGLONG t0Now(void)
+> {
+>     LARGE_INTEGER n;
+> 
+>     if (!s_t0Qpf) {
+>         LARGE_INTEGER f;
+>         QueryPerformanceFrequency(&f);
+>         s_t0Qpf = f.QuadPart;
+>         }
+>     QueryPerformanceCounter(&n);
+>     return n.QuadPart;
+> }
+> 
+> static LONGLONG t0Period(void)          /* PIT period of counter 0 in QPC units */
+> {
+>     return (LONGLONG)timers[0].initialCount * s_t0Qpf / 1193182;
+> }
+> 
+> /* raise one IRQ0, accepted no earlier than s_t0Due */
+> static void t0RaiseAtDue(LONGLONG now)
+> {
+>     LONGLONG us = (s_t0Due - now) * 1000000 / s_t0Qpf;
+> 
+>     if (us < 1000)
+>         us = 1000;
+>     g_DelayIrqPollMode = 1;               /* real deadlines (monitor keeps it) */
+>     host_DelayHwInterrupt(CPU_TIMER_INT, 0, 0xFFFFFFFF);   /* drop old deadline */
+>     host_DelayHwInterrupt(CPU_TIMER_INT, 1, (ULONG)us);
+> }
+> 
+> /* heartbeat thread: leave precise mode once the guest stopped steering */
+> static int t0PreciseActive(void)
+> {
+>     int active;
+> 
+>     if (!g_Timer0Precise)
+>         return 0;
+>     host_ica_lock();
+>     if (t0Now() - s_t0LastReload > s_t0Qpf * T0_PRECISE_HOLD_MS / 1000)
+>         g_Timer0Precise = 0;
+>     active = g_Timer0Precise != 0;
+>     host_ica_unlock();
+>     return active;
+> }
+> #endif
+> 
+> 
+1036a1196,1198
 > #ifdef HAXM
 >         unsigned long oldModulo = pcu->initialCount;
 > #endif
-1066a1158,1165
+1066a1229,1250
 > #ifdef HAXM
 >             /* ... but not when the same count is merely re-armed.  The
 >              * heartbeat queues a burst of IRQ0s (18.2 Hz on HAXM/WHP), and
 >              * Lemmings re-arms 4000h (72.8 Hz) every frame to keep IRQ0 in
 >              * step with the retrace: each reload threw the queued burst away
 >              * -> 8-60 IRQ0/s instead of 72.8, game in slow motion. */
->             if (modulo != oldModulo)
+>             host_ica_lock();
+>             if (modulo != oldModulo && (VirtualIca[ICA_MASTER].ica_isr & 1)) {
+>                 LONGLONG now = t0Now();
+>                 s_t0LastReload = now;
+>                 g_Timer0Precise = 1;      /* see "Precise IRQ0" above */
+>                 }
+>             if (g_Timer0Precise) {
+>                 LONGLONG now = t0Now();
+>                 ica_hw_interrupt_cancel(ICA_MASTER,CPU_TIMER_INT);
+>                 s_t0Due = now + t0Period();
+>                 t0RaiseAtDue(now);
+>                 }
+>             else if (modulo != oldModulo)
+>                 ica_hw_interrupt_cancel(ICA_MASTER,CPU_TIMER_INT);
+>             host_ica_unlock();
+> #else
+1067a1252
 > #endif
-1110a1210,1213
+1110a1296,1299
 > #ifdef HAXM
 >         if (pcu == &timers[0])
 >             countread = timer0_bda_synced_count(countread);
 > #endif
-2042a2146,2148
+2042a2232,2234
 > #ifdef HAXM
 >     TimerBatch = n > 0 ? (ULONG)n : 1;
 > #endif
-2175a2282,2290
+2165a2358,2375
+> #ifdef HAXM
+>     if (g_Timer0Precise) {
+>         /* Precise IRQ0: no heartbeat backlog; with no tick queued the
+>          * next one is due a period after the last (no catch-up burst). */
+>         EoiIntsPending = 0;
+>         EoiPending = 0;
+>         EoiDelayInUse = 0;
+>         if (CallCount == 0 && !(VirtualIca[ICA_MASTER].ica_irr & 1)) {
+>             LONGLONG now = t0Now();
+>             LONGLONG per = t0Period();
+>             s_t0Due += per;
+>             if (s_t0Due < now - per)
+>                 s_t0Due = now;
+>             t0RaiseAtDue(now);
+>             }
+>         return;
+>         }
+> #endif
+2175a2386,2394
 > #ifdef HAXM
 >         /* Timed delays: catch up when behind (see TimerBatch). */
 >         if (g_DelayIrqPollMode)
@@ -123,7 +230,7 @@
 >                                   );
 >         else
 > #endif
-2186a2302,2356
+2186a2406,2460
 >         /* Original code called
 >          *   host_DelayHwInterrupt(CPU_TIMER_INT, EoiIntsPending, ...)
 >          * to deliver all queued-up "missed" ticks as one batch.  Inside
@@ -179,9 +286,14 @@
 >                 }
 >             }
 > #else
-2193a2364
+2193a2468
 > #endif
-2306a2478,2487
+2287a2563,2566
+> #ifdef HAXM
+>     if (t0PreciseActive())
+>         return;                         /* precise IRQ0: ticks come from the EOI */
+> #endif
+2306a2586,2595
 > #ifdef HAXM
 >                             /* Timed delays (WHP): spread this heartbeat's n
 >                              * ticks over 9/10 of the interval, i.e. close to

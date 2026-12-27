@@ -242,6 +242,7 @@ extern volatile ULONG g_DelayIrqPollMode;               /* nt_eoi.c */
 extern void host_DelayHwInterruptPoll(void);            /* nt_eoi.c */
 extern LONG host_DelayHwInterruptNextDueUs(void);       /* nt_eoi.c */
 extern unsigned long GetTimer0InitialCount(void);       /* timer.c  */
+extern volatile ULONG g_Timer0Precise;                  /* timer.c  */
 /* Vista+ API; the NT4-era headers do not declare it (kernel32.lib has it). */
 HANDLE WINAPI CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -2166,7 +2167,8 @@ Return Value:
             unsigned long pit0 = GetTimer0InitialCount();
             g_DelayIrqPollMode =
                 (haxm_guest_in_pm() && pit0 >= HAXM_DELAYED_IRQ_MIN_COUNT) ||
-                (pit0 >= HAXM_RM_PACED_MIN_COUNT && pit0 < 65536 && pit0 != 0);
+                (pit0 >= HAXM_RM_PACED_MIN_COUNT && pit0 < 65536 && pit0 != 0) ||
+                g_Timer0Precise;   /* timer.c: IRQ0 timed from the PIT reload */
         }
 #endif
 
