@@ -1,6 +1,16 @@
+--- NT4\private\mvdm\softpc.new\host\src\nt_sbdsp.c
++++ nt\private\mvdm\softpc.new\host\src\nt_sbdsp.c
+26a27,28
+> void HostSbDirectDac(BYTE value);   // nt_sound.c
+> 
+714c716,717
+<         // Ignored
+---
+>         // Direct DAC sample: played through the PC speaker stream
+>         HostSbDirectDac(data);
 --- NT4\private\mvdm\softpc.new\host\src\nt_sound.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_sound.c
-70a71,895
+70a71,934
 > #ifndef NEC_98
 > /*
 >  * Sampled PC speaker stream.
@@ -44,6 +54,7 @@
 > #define SPK_RESYNC_MS       60          /* timeline error that forces a jump */
 > #define SPK_IDLE_CLOSE_MS   5000
 > #define SPK_AMP             9000
+> #define SPK_DAC_AMP         12000       /* full-scale SB direct DAC */
 > #define SPK_QSIZE           8192        /* power of 2 */
 > #define SPK_INF             ((ULONGLONG)0x4000000000000000)
 > 
@@ -60,6 +71,7 @@
 >     ULONGLONG clk;
 >     SPK_WAVE  w;
 >     BOOL      ppi;
+>     LONG      dac;              /* SB direct DAC level, -128..127 */
 > } SPK_EVENT;
 > 
 > typedef MMRESULT (WINAPI *SPK_WOOPEN)(LPHWAVEOUT, UINT, LPWAVEFORMATEX, DWORD, DWORD, DWORD);
@@ -81,6 +93,8 @@
 > static BOOL             SpkWantOpen = FALSE;
 > static SPK_WAVE         SpkSnapW;           /* current state, CPU thread */
 > static BOOL             SpkSnapPpi = FALSE;
+> static LONG             SpkSnapDac = 0;
+> static BOOL             SpkDacUsed = FALSE; /* stream runs for the DAC too */
 > static BOOL             SpkOpen = FALSE;    /* stream playing */
 > 
 > static LARGE_INTEGER    SpkQpf;
@@ -92,6 +106,7 @@
 > /* renderer thread only */
 > static SPK_WAVE         SpkW;
 > static BOOL             SpkPpi = FALSE;
+> static LONG             SpkDac = 0;
 > static ULONGLONG        SpkPos;             /* render position, clocks << 16 */
 > static ULONGLONG        SpkStep;            /* clocks << 16 per sample */
 > static LONG             SpkXPrev = 0, SpkYPrev = 0;
@@ -500,6 +515,7 @@
 >     EnterCriticalSection(&SpkLock);
 >     SpkW = SpkSnapW;
 >     SpkPpi = SpkSnapPpi;
+>     SpkDac = SpkSnapDac;
 >     SpkHead = SpkTail;
 >     SpkResync = FALSE;
 >     LeaveCriticalSection(&SpkLock);
@@ -514,18 +530,18 @@
 >     ULONGLONG dev, target, want, a, b, t, end, nextEv, hiClk, step;
 >     ULONG head, tail;
 >     LONGLONG err, adj, lim;
->     BOOL resync, lvl, active;
+>     BOOL resync, lvl, active, spk;
+>     LONGLONG dacClk;
 >     LONG x, y;
 > 
+>     /* in beep mode the stream only plays the SB direct DAC */
+>     spk = SpkMode == SPK_MODE_STREAM;
 >     EnterCriticalSection(&SpkLock);
->     resync = SpkResync || SpkMode != SPK_MODE_STREAM;
+>     resync = SpkResync || (!spk && !SpkDacUsed);
 >     tail = SpkTail;
 >     LeaveCriticalSection(&SpkLock);
 >     if (resync) {
 >         SpkTakeSnapshot(now);
->         if (SpkMode != SPK_MODE_STREAM) {
->             SpkPpi = FALSE;
->         }
 >         EnterCriticalSection(&SpkLock);
 >         tail = SpkTail;
 >         LeaveCriticalSection(&SpkLock);
@@ -561,15 +577,17 @@
 >         SpkPos += step;
 >         b = SpkPos >> 16;
 >         hiClk = 0;
+>         dacClk = 0;
 >         for (t = a; t < b; t = end) {
 >             while (head != tail && SpkQ[head].clk <= t) {
 >                 SpkW = SpkQ[head].w;
 >                 SpkPpi = SpkQ[head].ppi;
+>                 SpkDac = SpkQ[head].dac;
 >                 head = (head + 1) & (SPK_QSIZE - 1);
 >                 SpkLastEvQpc = now;
 >             }
 >             nextEv = head != tail ? SpkQ[head].clk : SPK_INF;
->             lvl = SpkLevel(&SpkW, t, &end) && SpkPpi;
+>             lvl = SpkLevel(&SpkW, t, &end) && SpkPpi && spk;
 >             if (end > b) {
 >                 end = b;
 >             }
@@ -579,8 +597,11 @@
 >             if (lvl) {
 >                 hiClk += end - t;
 >             }
+>             dacClk += (LONGLONG)SpkDac * (LONGLONG)(end - t);
 >         }
->         x = b > a ? (LONG)(hiClk * SpkAmp / (b - a)) : SpkXPrev;
+>         x = b > a ? (LONG)(hiClk * SpkAmp / (b - a)) +
+>                     (LONG)(dacClk * SPK_DAC_AMP / 128 / (LONGLONG)(b - a))
+>                   : SpkXPrev;
 >         /* DC blocker, ~19 Hz */
 >         y = x - SpkXPrev + (LONG)(((LONGLONG)SpkYPrev * 4085) >> 12);
 >         SpkXPrev = x;
@@ -593,7 +614,7 @@
 >     LeaveCriticalSection(&SpkLock);
 > 
 >     lvl = SpkLevel(&SpkW, SpkPos >> 16, &end);
->     active = SpkPpi && (SpkW.repeat || end < SPK_INF);
+>     active = spk && SpkPpi && (SpkW.repeat || end < SPK_INF);
 >     if (head != tail || active) {
 >         SpkLastEvQpc = now;
 >     }
@@ -730,14 +751,20 @@
 >     return SpkVClk + off + (ULONGLONG)SPK_PIT_HZ * SPK_VIRT_SHIFT_MS / 1000;
 > }
 > 
-> /* queue the current state; called with SoundLock held */
-> static VOID SpkPush(ULONGLONG clk)
+> /*
+>  * queue the current state; called with SoundLock held.  dac: the event is
+>  * an SB direct DAC write, which needs the stream even in beep mode.
+>  */
+> static VOID SpkPush(ULONGLONG clk, BOOL dac)
 > {
 >     DWORD id;
 >     BOOL wake = FALSE;
 > 
 >     SpkDecide();
->     if (SpkMode != SPK_MODE_STREAM) {
+>     if (dac) {
+>         SpkDacUsed = TRUE;
+>     }
+>     if (SpkMode != SPK_MODE_STREAM && !SpkDacUsed) {
 >         return;
 >     }
 >     if (SpkThreadH == NULL) {
@@ -755,7 +782,8 @@
 >     if (!SpkOpen) {
 >         /* the renderer starts from the snapshot */
 >         SpkResync = TRUE;
->         if (SpkSnapPpi && !SpkWantOpen) {
+>         if (((SpkSnapPpi && SpkMode == SPK_MODE_STREAM) || dac) &&
+>             !SpkWantOpen) {
 >             SpkWantOpen = TRUE;
 >             wake = TRUE;
 >         }
@@ -765,6 +793,7 @@
 >         SpkQ[SpkTail].clk = clk;
 >         SpkQ[SpkTail].w = SpkSnapW;
 >         SpkQ[SpkTail].ppi = SpkSnapPpi;
+>         SpkQ[SpkTail].dac = SpkSnapDac;
 >         SpkTail = (SpkTail + 1) & (SPK_QSIZE - 1);
 >     }
 >     LeaveCriticalSection(&SpkLock);
@@ -791,7 +820,7 @@
 >     SpkSnapW.second = lohi ? l : h;
 >     SpkSnapW.repeat = repeat ? TRUE : FALSE;
 >     LeaveCriticalSection(&SpkLock);
->     SpkPush(clk);
+>     SpkPush(clk, FALSE);
 > }
 > 
 > static VOID SpkOnPpi(BYTE value)
@@ -805,7 +834,27 @@
 >     EnterCriticalSection(&SpkLock);
 >     SpkSnapPpi = on;
 >     LeaveCriticalSection(&SpkLock);
->     SpkPush(SpkEventClk());
+>     SpkPush(SpkEventClk(), FALSE);
+> }
+> 
+> /*
+>  * Sound Blaster DSP command 10h (direct 8-bit DAC): the guest writes one
+>  * unsigned sample per call, usually from a fast IRQ0 handler (Blues
+>  * Brothers intro).  The level holds until the next write; it is mixed into
+>  * the speaker stream and stamped with the same IRQ0 virtual clock.
+>  */
+> static VOID SpkOnDac(BYTE value)
+> {
+>     LONG lvl = (LONG)value - 128;
+> 
+>     SpkInit();
+>     if (lvl == SpkSnapDac && SpkOpen) {
+>         return;
+>     }
+>     EnterCriticalSection(&SpkLock);
+>     SpkSnapDac = lvl;
+>     LeaveCriticalSection(&SpkLock);
+>     SpkPush(SpkEventClk(), TRUE);
 > }
 > 
 > static VOID SpkShutdown(VOID)
@@ -826,19 +875,19 @@
 > }
 > #endif /* !NEC_98 */
 > 
-107a933,934
+107a972,973
 > 	static BOOL bInitialized = FALSE;
 > 
-110c937,938
+110c976,977
 <     } else {
 ---
 > 		bInitialized = TRUE;
 >     } else if (bInitialized) {
-113a942,944
+113a981,983
 > #ifndef NEC_98
 >             SpkShutdown();
 > #endif
-192a1024,1032
+192a1063,1071
 > #ifndef NEC_98
 >   if (Freq) {
 >       SpkDecide();
@@ -848,18 +897,33 @@
 >       }
 > #endif
 > 
-215a1056,1061
+215a1095,1100
 > #ifndef NEC_98
 >           if (SpkBeepHook != NULL) {
 >               SpkBeepHook(Freq, Duration);
 >               return;
 >               }
 > #endif
-281a1128,1130
+281a1167,1169
 > #ifndef NEC_98
 >     SpkOnWave(delay, loclocks, hiclocks, lohi, repeat);
 > #endif
-314a1164,1166
+307a1196,1209
+>  *  Sound Blaster direct DAC sample (DSP command 10h), see SpkOnDac
+>  */
+> void HostSbDirectDac(BYTE value)
+> {
+> #ifndef NEC_98
+>    LOCK_SOUND();
+>    SpkOnDac(value);
+>    UNLOCK_SOUND();
+> #endif
+> }
+> 
+> 
+> 
+> /*
+314a1217,1219
 > #ifndef NEC_98
 >    SpkOnPpi(PortValue);
 > #endif
