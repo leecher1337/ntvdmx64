@@ -498,26 +498,44 @@
 >            }
 >            *value |= (half_word)hs_bit;
 >        }
-2554,2555c2673,2692
+2554,2555c2673,2710
 <        *value = 0x0d;
 <        input_status_register_zero.as_bfld.crt_interrupt = 1;   /* = VS */
 ---
 >        /*
 >         * A real vertical retrace lasts ~64 us; ours lasts 1 ms so that
 >         * polling loops with slow (VM exit) reads cannot miss it.  A program
->         * that saw VS, went away to draw a frame (no 3DAh read for >= 2
->         * units, 100-300 us) and waits for VS again would find it still set
->         * and draw several frames per refresh (WONDER! intro: scroller far
->         * too fast).  For such a program the retrace is over.
+>         * that saw VS, went away to draw a frame and waits for VS again would
+>         * find it still set and draw several frames per refresh (WONDER!
+>         * intro: scroller far too fast).  For such a program the retrace is
+>         * over: after a read gap of >= 2 units (100-300 us), or once VS has
+>         * been reported for VS_SEEN_US -- the UNTOUCH intro only waits for
+>         * VS to be set (no wait for its end) and its frame loop takes less
+>         * than 200 us on HAXM/WHP, so the gap rule alone let it scroll
+>         * several steps per refresh.  A reader polling for the end of VS
+>         * still sees it end about as soon as on real hardware.
 >         */
+> #define VS_SEEN_US 100
+>        SAVED LONGLONG VsSeenQpc = 0;   /* QPC time VS was first reported this cycle */
+>        SAVED LONGLONG VsSeenTicks = 0; /* VS_SEEN_US in QPC ticks */
+>        LARGE_INTEGER vs_li;
+>        if (VsSeenTicks == 0) {
+>            QueryPerformanceFrequency(&vs_li);
+>            VsSeenTicks = vs_li.QuadPart * VS_SEEN_US / 1000000;
+>            if (VsSeenTicks <= 0) VsSeenTicks = 1;
+>        }
+>        QueryPerformanceCounter(&vs_li);
 >        if (VsOverCycle != RefreshStartTime &&
->            VsSeenCycle == RefreshStartTime && ReadGap >= 2) {
+>            VsSeenCycle == RefreshStartTime &&
+>            (ReadGap >= 2 || vs_li.QuadPart - VsSeenQpc >= VsSeenTicks)) {
 >            VsOverCycle = RefreshStartTime;
 >        }
 >        if (VsOverCycle == RefreshStartTime) {
 >            *value = 0x05;
 >            input_status_register_zero.as_bfld.crt_interrupt = 0;   /* = !VS */
 >        } else {
+>            if (VsSeenCycle != RefreshStartTime)
+>                VsSeenQpc = vs_li.QuadPart;
 >            VsSeenCycle = RefreshStartTime;
 >            *value = 0x0d;
 >            input_status_register_zero.as_bfld.crt_interrupt = 1;   /* = VS */
