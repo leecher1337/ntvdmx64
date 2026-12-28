@@ -1150,6 +1150,30 @@ extern long __stdcall NtSetTimerResolution(unsigned long DesiredResolution,
 static volatile LONG g_pit_thread_stop = 0;
 static HANDLE        g_pit_thread       = NULL;
 
+/* IRQ0 re-raise gap (timer.c g_TimerIrq0Gap), as on HAXM: ticks queued by one
+ * heartbeat follow the guest's EOI a quarter PIT period later instead of
+ * immediately.  Without it, a backlog (the CPU thread was busy in a long host
+ * call, e.g. a DOS file write) was delivered at the first IF=1 boundary after
+ * each EOI -- inside the previous handler's exit path, right after its STI --
+ * and nested ever deeper: DOS/4GW's interrupt manager ran out of frames
+ * (BLOOD save: "error in interrupt chain" / #GP on its IRETD).  nt_eoi.c
+ * calls the rearm hook with the deadline; moving our waitable timer to it
+ * makes the thread nudge (or poll) in time. */
+static HANDLE volatile g_pit_timer_h = NULL;
+extern volatile ULONG g_TimerIrq0Gap;                   /* timer.c  */
+extern void (*g_DelayIrqRearmHook)(LONG DueUs);         /* nt_eoi.c */
+
+static void whp_irq0gap_rearm(LONG due_us)
+{
+    HANDLE h = g_pit_timer_h;
+    LARGE_INTEGER t;
+
+    if (!h)
+        return;
+    t.QuadPart = -(LONGLONG)(due_us > 0 ? due_us : 1) * 10;
+    SetWaitableTimer(h, &t, 0, NULL, NULL, FALSE);
+}
+
 static DWORD WINAPI pit_timer_thread_proc(LPVOID arg)
 {
     unsigned long cur_res = 0;
@@ -1161,6 +1185,11 @@ static DWORD WINAPI pit_timer_thread_proc(LPVOID arg)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     hTimer = CreateWaitableTimerExW(NULL, NULL,
                  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (hTimer) {
+        g_pit_timer_h = hTimer;
+        g_DelayIrqRearmHook = whp_irq0gap_rearm;
+        g_TimerIrq0Gap = 1;         /* re-raise gaps can be timed now */
+    }
 
     while (!g_pit_thread_stop) {
         unsigned long pit0 = GetTimer0InitialCount();
@@ -1223,6 +1252,9 @@ static DWORD WINAPI pit_timer_thread_proc(LPVOID arg)
          * time_tick() here -- that would over-generate. */
         hyperv_cancel_run_if_running();
     }
+    g_TimerIrq0Gap = 0;
+    g_DelayIrqRearmHook = NULL;
+    g_pit_timer_h = NULL;
     if (hTimer) CloseHandle(hTimer);
     NtSetTimerResolution(10000, 0, &cur_res);
     return 0;
