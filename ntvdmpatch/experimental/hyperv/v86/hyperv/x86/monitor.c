@@ -2957,8 +2957,11 @@ static DWORD vram_src_seg_base(DWORD cur_lin, int prefix_sz)
  * if fully handled (state GPRs + RIP advanced), FALSE to fall back. */
 static BOOL hyperv_emulate_vram_access(const WHV_MEMORY_ACCESS_CONTEXT *ma)
 {
-    int    code_32 = (!!(state._cr0 & 1u) && !(state._eflags & 0x20000u))
-                     ? (state._cs.operand_size ? 1 : 0) : 0;
+    /* Code size from this exit's context (CR0.PE, VM, CS.D): a trapped VRAM
+     * exit fetches only pull_vram's registers, and the CR0 in `state` can be
+     * stale -- 32-bit extender code was then decoded as 16-bit (DOOM's MOVSD
+     * wrote outside M), which is why the latch trap used to skip 32-bit PM. */
+    int    code_32 = g_exit_guest_pm32;
     DWORD  cs_base = (DWORD)state._cs.base;
     DWORD  ip      = code_32 ? (DWORD)state._eip : (DWORD)(WORD)state._eip;
     DWORD  cur_lin = cs_base + ip;
