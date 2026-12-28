@@ -74,6 +74,60 @@
 >         jmp     i31_fail_CY
 > 
 > i31_PhysMap     endp
+--- NT4\private\mvdm\dpmi32\int21map.c
++++ nt\private\mvdm\dpmi32\int21map.c
+1196a1197,1231
+> //
+> // A PM read into video memory lands in the sim32 scratch copy of
+> // A0000-BFFFF that Sim32GetVDMPointer hands out for video addresses, not in
+> // the VGA planes; only a flush writes it back through the current VGA state
+> // (demRead does this for real-mode reads).  Without it the data was lost:
+> // Jazz Jackrabbit (16-bit PM) BlockReads its sprite store straight into its
+> // A000 selector one plane at a time, so the latch-copied sprites came out
+> // blank or in solid colours.
+> //
+> static VOID
+> DpmiFlushVideoRead(
+>     USHORT Selector,
+>     ULONG StartOffset,
+>     ULONG Done,
+>     PUCHAR Data,
+>     ULONG Count
+>     )
+> {
+>     ULONG Start;
+> 
+>     //
+>     // Data points into the scratch copy only when the buffer started in
+>     // video memory; keep the flushed range inside the scratch copy.
+>     //
+>     if (Count == 0 || StartOffset + Done + Count > 0x10000) {
+>         return;
+>     }
+>     Start = SELECTOR_TO_INTEL_LINEAR_ADDRESS(Selector) + StartOffset;
+>     if (Start < 0xA0000 || Start + Done + Count > 0xC0000) {
+>         return;
+>     }
+>     Sim32FlushVDMPointer(((ULONG)Selector << 16) | (StartOffset + Done),
+>                          (USHORT)Count, Data, TRUE);
+> }
+> 
+1221a1257,1258
+>     USHORT ClientDS;
+>     ULONG ClientOffset;
+1239a1277,1278
+>     ClientDS = getDS();
+>     ClientOffset = (*GetDXRegister)();
+1270a1310,1313
+>             if (Function == 0x3F) {
+>                 DpmiFlushVideoRead(ClientDS, ClientOffset, BytesRead,
+>                                    ReadWriteData, getAX());
+>             }
+1278a1322,1325
+>             if (Function == 0x3F) {
+>                 DpmiFlushVideoRead(ClientDS, ClientOffset, BytesRead,
+>                                    ReadWriteData, BytesToRead);
+>             }
 --- NT4\private\mvdm\softpc.new\base\bios\bios.c
 +++ nt\private\mvdm\softpc.new\base\bios\bios.c
 43a44,46
@@ -1351,7 +1405,21 @@
 +++ nt\private\mvdm\v86\haxm\x86\sas.c
 71a72
 > extern int host_lfb_active(void);  /* nt_graph.c: a VBE 2.0 LFB mode is on screen */
-610a612,622
+602,604c603,608
+<  * Real/V86 mode only (last fetched CR0/EFLAGS, monitor.c haxm_guest_in_pm):
+<  * DOOM under DOS/4GW selects a latch state too, and trapping its flat Mode-Y
+<  * renderer would cost an exit per VRAM access.  Mirrors hyperv/x86/sas.c
+---
+>  * Not for 32-bit protected mode code (last fetched CR0/EFLAGS/CS, monitor.c
+>  * haxm_guest_in_pm32): DOOM under DOS/4GW selects a latch state too, and
+>  * trapping its flat Mode-Y renderer would cost an exit per VRAM access.
+>  * 16-bit protected mode traps like real mode: Jazz Jackrabbit (Borland
+>  * Pascal DPMI) keeps write mode 1 selected and restores the background with
+>  * latch copies -- untrapped, sprites left trails and enemies vanished.  Mirrors hyperv/x86/sas.c
+610c614,625
+< extern int haxm_guest_in_pm(void);   /* monitor.c: CR0.PE && !EFLAGS.VM (last fetched state) */
+---
+> extern int haxm_guest_in_pm32(void); /* monitor.c: PM with 32-bit CS (last fetched state) */
 > extern void noteVramLatchLoad(void); /* vga_prts.c: latch load seen, keep unchained 256 trapped */
 > 
 > /* Bytes the flat-path sync of the current exit forwarded to CVIDC, and the
@@ -1363,7 +1431,7 @@
 >  * CVIDC.  Reset at the start of every sync. */
 > static DWORD    s_sync_fwd_count = 0;
 > static sys_addr s_sync_fwd_addr  = 0;
-619a632,667
+619a635,670
 > 
 > /* A banked SVGA window (VESA/V7 256-colour, e.g. GVFM) moved to another
 >  * bank (ega_prts.c set_banking -> host_vram_bank_hook).  The guest reads and
@@ -1400,7 +1468,11 @@
 >     memcpy((PBYTE)haxm_videocmp_copy,
 >            getPtrToPhysAddrByte(gvi_pc_low_regen), vram_size);
 > }
-741a790,798
+685c736
+<                         !haxm_guest_in_pm() && getVramLatchTrap());
+---
+>                         !haxm_guest_in_pm32() && getVramLatchTrap());
+741a793,801
 >     /* A latch-only trap arms right after this exit's sync forwarded a single
 >      * byte: the guest wrote it and read it back to load the latches.  Repeat
 >      * the read through CVIDC (loads the latches) and keep the game trapped. */
@@ -1410,7 +1482,7 @@
 >         noteVramLatchLoad();
 >     }
 >     s_sync_fwd_count = 0;
-859a917,937
+859a920,940
 > 	/* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
 > 	 * this aperture: the guest writes its pixels to plain RAM with no VM exit,
 > 	 * so the shadow scan below cannot see them and any_changed would stay
@@ -1432,23 +1504,23 @@
 > 		return;
 > 	}
 > 
-894a973
+894a976
 > 	s_sync_fwd_count = 0;
-993a1073
+993a1076
 > 					{
-994a1075,1077
+994a1078,1080
 > 						s_sync_fwd_count++;
 > 						s_sync_fwd_addr = gvi_pc_low_regen + i + j;
 > 					}
-1006a1090
+1006a1093
 > 					{
-1007a1092,1094
+1007a1095,1097
 > 						s_sync_fwd_count++;
 > 						s_sync_fwd_addr = gvi_pc_low_regen + i + j;
 > 					}
-1240a1328
+1240a1331
 > 	host_vram_bank_hook = vram_bank_hook;
-3230a3319,3326
+3230a3322,3329
 > 			break;
 > 
 > 		case SAS_DANGEROUS:
@@ -1479,11 +1551,31 @@
 >                             SYNC_FWD_NOTE(gpa + b);
 673a688
 >                             SYNC_FWD_NOTE(gpa + b);
-730a746
+720,721c735,736
+<  * Real/V86 mode only: the in-process decoder (monitor.c
+<  * hyperv_emulate_vram_access) assumes real-mode code and addresses the
+---
+>  * Not for 32-bit protected mode code (monitor.c hyperv_guest_in_pm32): the
+>  * in-process decoder (monitor.c hyperv_emulate_vram_access) addresses the
+723,725c738,743
+<  * so a protected-mode extender game (DOOM via DOS/4GW selects a latch state
+<  * too) must stay on the flat path -- it was decoded as 16-bit code and its
+<  * MOVSD wrote "outside M".  Set 0 for A/B. */
+---
+>  * and a 32-bit extender game (DOOM via DOS/4GW selects a latch state too)
+>  * must stay on the flat path -- it was decoded as 16-bit code and its MOVSD
+>  * wrote "outside M".  16-bit protected mode traps like real mode (the
+>  * decoder serves WPS's trapped planar EGA there already): Jazz Jackrabbit
+>  * (Borland Pascal DPMI) keeps write mode 1 selected and restores the
+>  * background with latch copies.  Set 0 for A/B. */
+730c748,749
+< extern int hyperv_guest_in_pm(void); /* monitor.c: CR0.PE && !EFLAGS.VM at this exit */
+---
+> extern int hyperv_guest_in_pm32(void); /* monitor.c: PM with 32-bit CS at this exit */
 > extern void noteVramLatchLoad(void); /* vga_prts.c: latch load seen, keep unchained 256 trapped */
-764a781
+764a784
 >     s_sync_fwd_count = 0;
-777a795,813
+777a798,816
 >     /* A VBE 2.0 linear-frame-buffer mode paints from the LFB hole, never from
 >      * this aperture: the guest writes its pixels to plain RAM with no VM exit,
 >      * so the shadow scan below cannot see them and any_changed would stay
@@ -1503,7 +1595,7 @@
 >         return;
 >     }
 > 
-904a941,976
+904a944,979
 > 
 > /* A banked SVGA window (VESA/V7 256-colour, e.g. GVFM) moved to another
 >  * bank (ega_prts.c set_banking -> host_vram_bank_hook).  The guest reads and
@@ -1540,7 +1632,11 @@
 >     memcpy((PBYTE)haxm_videocmp_copy,
 >            getPtrToPhysAddrByte(gvi_pc_low_regen), vram_size);
 > }
-993a1066,1075
+942c1017
+<                         !hyperv_guest_in_pm() && getVramLatchTrap());
+---
+>                         !hyperv_guest_in_pm32() && getVramLatchTrap());
+993a1069,1078
 >     /* A latch-only trap arms right after this exit's sync forwarded a single
 >      * byte: the guest wrote it and read it back to load the latches.  Repeat
 >      * the read through CVIDC (loads the latches) and keep the game trapped. */
@@ -1551,9 +1647,9 @@
 >     }
 >     s_sync_fwd_count = 0;
 > 
-1307a1390
+1307a1393
 > 	host_vram_bank_hook = vram_bank_hook;
-3312a3396,3403
+3312a3399,3406
 > 			break;
 > 
 > 		case SAS_DANGEROUS:
