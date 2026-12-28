@@ -1384,6 +1384,7 @@ static BOOL vi_shift(int op, DWORD *val, unsigned cnt, int sz, DWORD *ef)
 /* Run the guest from the shadow state's CS:IP.  Returns the number of
  * instructions executed (0 = none, nothing touched). */
 #define VI_SEGSTOP(mr, sel) goto stop_op
+#define VI_0FSTOP(o) goto stop_op
 /* FS/GS load (MOV Sreg / POP): like DS/ES.  A null selector is legal in
  * protected mode (it only faults when used): load it and mark the register
  * unusable for overrides. */
@@ -2115,25 +2116,60 @@ static ULONG vram_interp_run(void)
                 goto out;
             }
 
-            case 0x0F: {                        /* PUSH/POP FS/GS only */
-                BYTE op2 = M[cs + (USHORT)ip];
-                if (op2 == 0xA0 || op2 == 0xA8) {
+            case 0x0F: {                        /* 386 two-byte opcodes, 16-bit operands */
+                BYTE op2 = FETCH8();
+                if (op2 >= 0x80 && op2 <= 0x8F) {           /* Jcc rel16 */
+                    USHORT d = FETCH16();
+                    if (vi_cond(op2 & 0xF, ef)) ip = (USHORT)(ip + d);
+                    break;
+                }
+                if (op2 == 0xA0 || op2 == 0xA8) {           /* PUSH FS/GS */
                     STK_CHECK_PUSH();
-                    ip++;
                     PUSH16((op2 == 0xA0) ? fs_sel : gs_sel);
                     break;
                 }
-                if (op2 == 0xA1 || op2 == 0xA9) {
+                if (op2 == 0xA1 || op2 == 0xA9) {           /* POP FS/GS */
                     USHORT sv;
                     STK_CHECK_POP(0);
                     sv = *(const USHORT *)((const BYTE *)Start_of_M_area + vi_ss_base + VI_R16(4));
                     if (!vi_seg_load_fsgs(op2 == 0xA1, sv, &pm_fs, &pm_gs, &fs_sel, &gs_sel, &fs, &gs,
                                           &fs_lim, &gs_lim, &fs_ok, &gs_ok, &seg_dirty)) goto stop_op;
-                    ip++;
                     (void)POP16();
                     break;
                 }
-                goto stop_op;
+                if (op2 == 0xB4 || op2 == 0xB5) {           /* LFS/LGS r16, m16:16 */
+                    USHORT off, sel;
+                    MODRM_DECODE();
+                    if (isreg || (!vi_pm && ea > 0xFFFFFu - 3) || (int)ea_off > (int)ea_lim - 3 ||
+                        !(kind = vi_mem_kind(ea, 4))) goto stop_mem;
+                    off = (USHORT)vi_rd(ea, 2, kind);
+                    sel = (USHORT)vi_rd(ea + 2, 2, kind);
+                    if (!vi_seg_load_fsgs(op2 == 0xB4, sel, &pm_fs, &pm_gs, &fs_sel, &gs_sel, &fs, &gs,
+                                          &fs_lim, &gs_lim, &fs_ok, &gs_ok, &seg_dirty)) goto stop_op;
+                    VI_R16(mreg) = off;
+                    break;
+                }
+                if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {   /* MOVZX/MOVSX r16 */
+                    sz = (op2 & 1) ? 2 : 1;
+                    MODRM_DECODE();
+                    if (!isreg && !(kind = vi_mem_kind(ea, sz))) goto stop_mem;
+                    a = isreg ? ((sz == 1) ? *vi_r8p(rm) : VI_R16(rm)) : vi_rd(ea, sz, kind);
+                    if (op2 == 0xBE) a = (USHORT)(short)(signed char)(BYTE)a;
+                    VI_R16(mreg) = (USHORT)a;
+                    break;
+                }
+                VI_0FSTOP(op2);
+            }
+            case 0xC8: {                        /* ENTER imm16, 0 */
+                USHORT size = FETCH16(), sp_;
+                if (FETCH8() != 0) goto stop_op;
+                STK_CHECK_PUSH();
+                PUSH16(VI_R16(5));
+                sp_ = VI_R16(4);
+                if (size > (USHORT)(sp_ - vi_ss_lo)) goto stop_mem;
+                VI_R16(5) = sp_;
+                VI_R16(4) = (USHORT)(sp_ - size);
+                break;
             }
             case 0xC9: {                        /* LEAVE: SP = BP, POP BP */
                 DWORD  sb_ = vi_get_stack_base();
