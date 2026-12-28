@@ -658,11 +658,11 @@
 > 
 2607a2733
 >    vga_raster_start = RefreshStartTime;	/* raster phase for vga_display_paint_held */
-2965a3092,3094
+2980a3107,3109
 > #ifdef NTVDM
 > 			disp_hold_paint = FALSE;	/* start address and panning complete */
 > #endif
-3543a3673,3688
+3558a3688,3703
 > }
 > 
 > /* Horizontal pel panning for the 256-colour renderers (nt_vga.c), in source

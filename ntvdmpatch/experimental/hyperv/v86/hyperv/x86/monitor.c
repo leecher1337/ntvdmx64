@@ -3364,6 +3364,81 @@ static void vi_io_cont_result(USHORT port, ULONG ops)
         (*c)--;
 }
 
+/* Status-register polling (IN 3DAh/3BAh) in real mode or 16-bit protected
+ * mode continues in the interpreter too, like a string OUT: each read is a VM
+ * exit of ~40 us on WHP, longer than a scan line (31.8 us).  Tubular Worlds
+ * calibrates its frame timer by counting 398 hsyncs against the PIT; with
+ * exit-paced reads the count took ~35 ms instead of 12.7 ms, so the game set
+ * its PIT to ~29 Hz (title ~48 Hz) instead of 70 Hz and ran at that frame
+ * rate.  In the interpreter the reads are ~1 us apart and the emulated hsync
+ * (vga_prts.c, paced by real scan lines) is counted at its real rate.  The
+ * fast I/O path is skipped for such a read so the slow path has the full
+ * register state the interpreter needs; the per-port credit stops this for
+ * programs whose polling the interpreter cannot run. */
+static int g_io_cont_status;              /* this exit: continue after the IN */
+/* Only polling with interrupts disabled (the calibration case): Keen 4 waits
+ * for the retrace with IF=1 at ~40000 reads/s, and running those waits in the
+ * interpreter cost it timer ticks (450-550 of 560 IRQ0/s) and keystrokes.  A
+ * run also ends when the guest enables interrupts (after an STI's shadow) or
+ * goes VI_IOS_IDLE instructions without port I/O, i.e. leaves the loop. */
+static BOOL  vi_io_status;                /* this run follows a status read */
+static ULONG vi_io_last_n;                /* n at the last port I/O */
+#define VI_IOS_IDLE 48
+/* Per polling site (linear address of the IN): continuing pays off only for
+ * a long loop.  Keen 4 also polls with IF=0 (CLI / STI;JMP;CLI around its
+ * page flip), but leaves after a few reads: each such exit then took the
+ * slow path (full register fetch + push) for a ~140-instruction run, 6000-8000
+ * times a second -- far worse than the fast exit.  So every site gets one try;
+ * a run with fewer than VI_IOS_GOOD port accesses benches the site for
+ * VI_IOS_BENCH further reads, a good run (Tubular Worlds' calibration: ~800
+ * reads per run) keeps it. */
+#define VI_IOS_SITES 64
+#define VI_IOS_GOOD  64
+#define VI_IOS_BENCH 65536
+static struct { DWORD lin; ULONG bench; } s_vi_ios_site[VI_IOS_SITES];
+static int g_io_cont_site = -1;           /* site of this exit's IN */
+
+static int whp_io_site(DWORD lin)
+{
+    int i = (int)((lin ^ (lin >> 6)) & (VI_IOS_SITES - 1));
+    if (s_vi_ios_site[i].lin != lin) {     /* new site (or collision): one try */
+        s_vi_ios_site[i].lin = lin;
+        s_vi_ios_site[i].bench = 0;
+    }
+    return i;
+}
+
+static void whp_io_site_result(ULONG ops)
+{
+    if (g_io_cont_site >= 0 && ops < VI_IOS_GOOD)
+        s_vi_ios_site[g_io_cont_site].bench = VI_IOS_BENCH;
+    g_io_cont_site = -1;
+}
+
+static int whp_io_cont_status(const WHV_RUN_VP_EXIT_CONTEXT *e)
+{
+    const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &e->IoPortAccess;
+    int site;
+
+    g_io_cont_status = 0;
+    if (e->ExitReason != WHvRunVpExitReasonX64IoPortAccess ||
+        io->AccessInfo.IsWrite || io->AccessInfo.StringOp ||
+        (io->PortNumber != 0x3DA && io->PortNumber != 0x3BA))
+        return 0;
+    if (g_exit_guest_pm32 || (e->VpContext.Rflags & 0x20100u) ||
+        (e->VpContext.Rflags & 0x200u) ||  /* IF=1: see below */
+        (GLOBAL_nanoDebugControl & HV_NANO_ENABLED) || g_retf_on_next_exit)
+        return 0;
+    site = whp_io_site((DWORD)e->VpContext.Cs.Base + (DWORD)e->VpContext.Rip);
+    if (s_vi_ios_site[site].bench) {
+        s_vi_ios_site[site].bench--;
+        return 0;
+    }
+    g_io_cont_site = site;
+    g_io_cont_status = 1;
+    return 1;
+}
+
 /* With the aperture flat (possible only in vi_io_mode), a video port access
  * needs the flat copy reconciled first, as the exit path does -- except the
  * DAC (see whp_exit_is_dac_io) and the status register. */
@@ -3741,9 +3816,13 @@ static ULONG vram_interp_run(void)
              gs_ok = state._gs.present && (!vi_pm || vi_pm_seg_ok(&state._gs)); \
          } } while (0)
 
-    while (n < VI_BUDGET) {
+    vi_io_last_n = 0;
+    while (n < VI_BUDGET &&
+           !(vi_io_status && (n - vi_io_last_n > VI_IOS_IDLE ||
+                              ((ef & 0x200u) && !shadow)))) {
         USHORT ip0 = ip;
         DWORD  seg = 0xFFFFFFFF;        /* override */
+        ULONG  ops0 = vi_io_ops;        /* port I/O by this instruction? */
         USHORT seglim = 0xFFFF;         /* its last valid offset */
         USHORT ea_off = 0, ea_lim = 0xFFFF;   /* MODRM_DECODE: offset, limit */
         int    rep = 0, sh = shadow;
@@ -4446,6 +4525,8 @@ static ULONG vram_interp_run(void)
                 goto stop_op;
             }
         }
+        if (vi_io_ops != ops0)
+            vi_io_last_n = n;
         n++;
         continue;
 
@@ -5182,6 +5263,10 @@ cpu_simulate(
                                     &exit, sizeof(exit));
         whp_regcache_invalidate();
         InterlockedExchange(&g_in_whvrunvp,   0);
+#if WHP_VRAM_INTERP
+        g_io_cont_status = 0;          /* set again by whp_io_cont_status */
+        g_io_cont_site = -1;
+#endif
 #if WHP_DELAYED_IRQ_POLL
         host_DelayHwInterruptPoll();   /* release delayed IRQ lines that are due */
 #endif
@@ -5242,6 +5327,13 @@ cpu_simulate(
                 haxm_sync_vram();
         }
 
+#if WHP_VRAM_INTERP
+        /* Status-register polling continues in the interpreter (slow path
+         * below) -- decided before the fast-path test, which is skipped
+         * while an IRQ is pending: Tubular Worlds calibrates with CLI and
+         * IRQ0 pending, so that is exactly when it matters. */
+        (void)whp_io_cont_status(&exit);
+#endif
         /* -------- I/O fast-path --------
          * The dominant exit for planar blitters (DOOM hammering the VGA
          * Map-Mask at 3C5h ~9000x/s) is a simple port OUT.  Service it from
@@ -5256,6 +5348,9 @@ cpu_simulate(
                 (g_rm_fastpit && !(exit.VpContext.Rflags & 0x200)))
             && !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED)
             && !g_retf_on_next_exit
+#if WHP_VRAM_INTERP
+            && !g_io_cont_status
+#endif
             && hyperv_io_fastpath(&exit)) {
             hyperv_vga_io_done(&exit.IoPortAccess);
             if (*pNtVDMState & VDM_INTERRUPT_PENDING)
@@ -5492,17 +5587,25 @@ cpu_simulate(
             MARK(REG_GROUP_GPRS);
             hyperv_vga_io_done(io);
 #if WHP_VRAM_INTERP
-            /* String OUT: continue the guest code in the interpreter (see
-             * vi_io_mode) -- the full state is here already. */
-            if (io->AccessInfo.StringOp && io->AccessInfo.IsWrite &&
-                !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED) &&
-                !g_retf_on_next_exit &&
-                vi_io_cont_want(io->PortNumber)) {
+            /* String OUT, or a status-register read (whp_io_cont_status):
+             * continue the guest code in the interpreter (see vi_io_mode) --
+             * the full state is here already. */
+            if ((g_io_cont_status ||
+                 (io->AccessInfo.StringOp && io->AccessInfo.IsWrite &&
+                  !(GLOBAL_nanoDebugControl & HV_NANO_ENABLED) &&
+                  !g_retf_on_next_exit &&
+                  vi_io_cont_want(io->PortNumber)))) {
+                vi_io_status = g_io_cont_status;
+                g_io_cont_status = 0;
                 vi_io_mode = TRUE;
                 vi_io_ops = 0;
                 (void)vram_interp_run();
-                vi_io_cont_result(io->PortNumber, vi_io_ops);
+                if (vi_io_status)
+                    whp_io_site_result(vi_io_ops);
+                else
+                    vi_io_cont_result(io->PortNumber, vi_io_ops);
                 vi_io_mode = FALSE;
+                vi_io_status = FALSE;
             }
 #endif
 

@@ -449,7 +449,7 @@
 >        ULONG ncyc = cycles / IPSTAT1_CYCLE_TIME;
 >        RefreshStartTime += ncyc * IPSTAT1_CYCLE_TIME;
 >        cycles -= ncyc * IPSTAT1_CYCLE_TIME;
-2543,2544c2619,2648
+2543,2544c2619,2663
 <        if (((cycles - IPSTAT1_STATE_0) % 3) == 0)
 <            *value |= 0x01;
 ---
@@ -462,9 +462,18 @@
 >             * timer that way and ran at a fraction of the frame rate when
 >             * the bit flipped on every read or on a 100 us grid.  A slow
 >             * reader still sees the bit alternate, so an hsync wait never
->             * takes more than one line or two reads. */
+>             * takes more than one line or two reads.
+>             * Lines a fast reader missed in a short gap (a VM exit of 40-80 us
+>             * between interpreted polling reads on WHP) are still delivered,
+>             * one per two reads, up to HS_MAX_DEBT lines; the debt starts
+>             * afresh each frame.  Tubular Worlds counts 398 of the ~400
+>             * display lines: dropping a few pushed the count past the display
+>             * period, the timer it derives fired after the next retrace and
+>             * the game ran at half its frame rate. */
+> #define HS_MAX_DEBT 8
 >            SAVED LONGLONG hs_tpl100 = 0;   /* QPC ticks per line * 100 */
 >            SAVED LONGLONG hs_last_line = -1;
+>            SAVED ULONG hs_frame = 0;
 >            SAVED int hs_bit = 0;
 >            LARGE_INTEGER hs_li;
 >            LONGLONG hs_line;
@@ -475,15 +484,21 @@
 >            }
 >            QueryPerformanceCounter(&hs_li);
 >            hs_line = hs_li.QuadPart * 100 / hs_tpl100;
+>            if (hs_frame != RefreshStartTime || hs_last_line < 0) {
+>                hs_frame = RefreshStartTime;    /* new frame: no debt */
+>                hs_last_line = hs_line - 1;
+>            }
+>            if (hs_last_line < hs_line - HS_MAX_DEBT)
+>                hs_last_line = hs_line - HS_MAX_DEBT;
 >            if (hs_bit)
 >                hs_bit = 0;
->            else if (hs_line != hs_last_line) {
+>            else if (hs_last_line < hs_line) {
 >                hs_bit = 1;
->                hs_last_line = hs_line;
+>                hs_last_line++;
 >            }
 >            *value |= (half_word)hs_bit;
 >        }
-2554,2555c2658,2677
+2554,2555c2673,2692
 <        *value = 0x0d;
 <        input_status_register_zero.as_bfld.crt_interrupt = 1;   /* = VS */
 ---
