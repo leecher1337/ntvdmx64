@@ -497,7 +497,17 @@
 > 					EGA_GRAPHICS_MARKING, NO_SCROLL);
 > 			else
 > 				set_gfx_update_routines( ega_wrap_split_graph_update, EGA_GRAPHICS_MARKING, NO_SCROLL );
-569a582,587
+542c554,560
+< 	set_200_scan_lines( (get_screen_height()/get_pc_pix_height()) == 200 );
+---
+> 	/* Not for 256 colours: only the host's EGA_HI routines handle 256-colour
+> 	 * painting (chain 4, unchained, line doubling); EGA_MED paints 16-colour
+> 	 * planar.  Mode 13h doubles by max scan line 1 and counts as 400 lines,
+> 	 * but SCROLLER.EXE doubles by the CR09 scan-double bit (pc_pix_height 2),
+> 	 * counted as 200 lines -> EGA_MED -> striped garbage. */
+> 	set_200_scan_lines( !get_256_colour_mode() &&
+> 		(get_screen_height()/get_pc_pix_height()) == 200 );
+569a588,593
 > 
 > #ifdef NTVDM
 > 	/* text the console cannot show: graphical text (gfx_updt.c) */
@@ -1037,7 +1047,16 @@
 >                  */
 >                 if (vesa_painting_enabled ||
 >                     (get_seq_chain4_mode() && get_chain4_mode()))
-1742a1970,1982
+1697c1924,1929
+<                         if (get_char_height() == 2)
+---
+>                         /* 200 lines doubled to 400: by max scan line 1
+>                          * (mode 13h) or by the CR09 scan-double bit with max
+>                          * scan line 0 (SCROLLER.EXE's Mode X: CR09 = C0h).
+>                          * The base update routines count lines in
+>                          * char_height * pc_pix_height units either way. */
+>                         if (get_char_height() * get_pc_pix_height() == 2)
+1742a1975,1987
 > #ifndef NEC_98
 >     /* A text mode the console cannot show (tiny cells, own font) is
 >      * painted as graphics, glyph by glyph: see vga_text_wants_gfx(). */
@@ -1051,7 +1070,7 @@
 >     }
 > #endif /* !NEC_98 */
 > 
-2091a2332,2377
+2091a2337,2382
 > /*
 >  * Palette apply cache.
 >  *
@@ -1098,9 +1117,9 @@
 >     vlt_may_skip = FALSE;
 > }
 > 
-2133a2420
+2133a2425
 >     BOOL vlt_same = FALSE;
-2157c2444,2449
+2157c2449,2454
 <             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 ---
 >             vlt_same = nt_vlt_unchanged(vga_color);
@@ -1109,12 +1128,12 @@
 >                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 >                 nt_vlt_remember(vga_color);
 >             }
-2200c2492,2493
+2200c2497,2498
 <                 if ((sc.ModeType == GRAPHICS) && (bg_col_mask == 0x70))
 ---
 >                 if ((sc.ModeType == GRAPHICS) && (bg_col_mask == 0x70) &&
 >                     !nt_gfx_text)   /* graphical text: real attributes */
-2215c2508,2513
+2215c2513,2518
 <             SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 ---
 >             vlt_same = nt_vlt_unchanged(vga_color);
@@ -1123,14 +1142,14 @@
 >                 SetPaletteEntries(sc.ColPalette, 0, VGA_DAC_SIZE, &vga_color[0]);
 >                 nt_vlt_remember(vga_color);
 >             }
-2284c2582,2585
+2284c2587,2590
 <     if (sc.ScreenBufHandle)             // only sensible in gfx context
 ---
 >     if (sc.ScreenBufHandle && !vlt_same && vlt_may_skip
 >         && nt_palette_apply_async(sc.ScreenBufHandle, sc.ColPalette))
 >         ;                               // the paint tick's: queued
 >     else if (sc.ScreenBufHandle && !vlt_same) // only sensible in gfx context
-2709a3011
+2709a3016
 >         nt_vlt_reset();
 --- NT4\private\mvdm\softpc.new\host\src\nt_msscs.c
 +++ nt\private\mvdm\softpc.new\host\src\nt_msscs.c
