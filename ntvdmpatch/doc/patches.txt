@@ -57,6 +57,12 @@ declaration.patch   - In cdecl calling convention, prototypes of functions
                       without parameters are possible, but on Windows with
                       __sdtcall, this would cause linking errors.
                       This patch fixes wrong declarations.
+demsrch.patch       - FindFirst/FindNext: decide on the 8.3 alias by
+                      ShortNameLength, not ShortName[0]. SMB servers may
+                      leave junk in ShortName for files without an alias,
+                      then a zero-length conversion gave a NULL buffer and
+                      a write to address 0 (#345). Bug also present in
+                      classic NTVDM.
 dpmf.patch          - GetLongPathNameW signature is no good
 dpmi.patch          - Patches to DPMI sourcecode (MINNT and old-src need to
                       use the same old DPMI code from old-src).

@@ -1,0 +1,17 @@
+Index: nt/private/mvdm/dos/dem/demsrch.c
+===================================================================
+1683a1684,1689
+>     // Test ShortNameLength, not ShortName[0]: when a file has no 8.3
+>     // alias, some SMB servers return ShortNameLength 0 but leave junk
+>     // in the ShortName buffer.  Converting a zero-length string sets
+>     // OemString.Buffer to NULL, and the terminator store below then
+>     // writes to address 0 (issue #345).
+>     //
+1685c1691
+<         (SpacesInName && (DirInfo->ShortName[0] != UNICODE_NULL))) {
+---
+>         (SpacesInName && DirInfo->ShortNameLength)) {
+1687c1693
+<         if (DirInfo->ShortName[0] == UNICODE_NULL) {
+---
+>         if (!DirInfo->ShortNameLength) {
